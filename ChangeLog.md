@@ -5,6 +5,15 @@
 
 ### Changes
 
+## Version 0.6.2
+### Features
+
+### Fixes
+* Don't pull in OpenSSL when the `networking` feature is disabled
+
+### Changes
+* Removed the direct `openssl` and `openssl-sys` dependencies (OpenSSL is still used for TLS through `reqwest`)
+
 ## Version 0.6.1
 ### Features
 
