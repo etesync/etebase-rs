@@ -5,6 +5,15 @@
 
 ### Changes
 
+## Version 0.6.3
+### Features
+
+### Fixes
+* Bump `reqwest` to 0.12 to address RUSTSEC-2026-0258 (`h2` unbounded empty DATA frames)
+
+### Changes
+* Bumped the MSRV to 1.64.0 (required by `reqwest` 0.12)
+
 ## Version 0.6.2
 ### Features
 
