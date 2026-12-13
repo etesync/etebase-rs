@@ -6,7 +6,7 @@ repository = "https://github.com/etesync/etebase-rs/"
 version = "0.6.2"
 authors = ["Tom Hacohen <tom@stosb.com>"]
 edition = "2018"
-rust-version = "1.63.0"
+rust-version = "1.64.0"
 license = "BSD-3-Clause"
 readme = "README.md"
 keywords = ["encryption", "sync", "etesync", "cryptography", "firebase"]
@@ -29,7 +29,7 @@ serde = { version = "^1.0.136", features = ["derive"] }
 serde_bytes = "^0.11.5"
 serde_repr = "^0.1.7"
 rmp-serde = "^1.1.0"
-reqwest = { version = "^0.11.10", features = ["blocking"], optional = true }
+reqwest = { version = "^0.12.28", features = ["blocking"], optional = true }
 remove_dir_all = "^0.8.2"
 
 # transitive depenceny through sodiumoxide, we need Signature::from_bytes()
