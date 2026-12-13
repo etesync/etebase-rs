@@ -1,0 +1,6 @@
+[advisories]
+ignore = [
+    # sodiumoxide is deprecated/unmaintained. There is no maintained drop-in
+    # replacement yet, and migrating off it is a larger effort.
+    "RUSTSEC-2021-0137",
+]
