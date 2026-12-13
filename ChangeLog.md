@@ -5,6 +5,14 @@
 
 ### Changes
 
+## Version 0.6.4
+### Features
+
+### Fixes
+* Require OpenSSL 3 compatible versions of `openssl` (0.10.45) and `openssl-sys` (0.9.80), which are pulled in through `reqwest`. Older versions fail to build against OpenSSL 3
+
+### Changes
+
 ## Version 0.6.3
 ### Features
 
