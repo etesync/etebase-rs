@@ -5,6 +5,14 @@
 
 ### Changes
 
+## Version 0.6.5
+### Features
+
+### Fixes
+* Report the server's actual error instead of `Code: 'null'. Detail: 'null'`. Error bodies are now decoded leniently: FastAPI request validation errors (HTTP 422) list each failing field and its message, per-field errors (e.g. which items failed in a conflict and why, including nested dependency failures) are appended to the message, and undecodable bodies include the status code and a snippet of the body
+
+### Changes
+
 ## Version 0.6.4
 ### Features
 
