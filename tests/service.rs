@@ -806,6 +806,39 @@ fn item_batch_stoken() -> Result<()> {
 }
 
 #[test]
+fn item_deps_never_uploaded() -> Result<()> {
+    let etebase = init_test(&USER)?;
+    let col_mgr = etebase.collection_manager()?;
+    let col_meta = ItemMetadata::new().set_name(Some("Collection")).clone();
+    let col = col_mgr.create("some.coltype", &col_meta, b"")?;
+    col_mgr.upload(&col, None)?;
+
+    let it_mgr = col_mgr.item_manager(&col)?;
+    let meta = ItemMetadata::new().set_name(Some("Item")).clone();
+    let item = it_mgr.create(&meta, b"")?;
+    // Never uploaded, so it has no etag, and the dep is sent without one.
+    let dep = it_mgr.create(&meta, b"")?;
+
+    // Servers that require an etag on deps reject the request with a 422 validation error,
+    // which should be reported clearly. Fixed servers should report a conflict instead.
+    let check = |res: Result<()>| match res {
+        Err(Error::Http(msg)) => {
+            assert!(msg.contains("HTTP error 422!"), "{}", msg);
+            assert!(msg.contains("etag"), "{}", msg);
+            assert!(!msg.contains("null"), "{}", msg);
+        }
+        Err(Error::Conflict(_)) => (),
+        Err(err) => panic!("Unexpected error: {:?}", err),
+        Ok(()) => panic!("Got OK when expected failure"),
+    };
+
+    check(it_mgr.transaction_deps(iter::once(&item), iter::once(&dep), None));
+    check(it_mgr.batch_deps(iter::once(&item), iter::once(&dep), None));
+
+    etebase.logout()
+}
+
+#[test]
 fn item_fetch_updates() -> Result<()> {
     let etebase = init_test(&USER)?;
     let col_mgr = etebase.collection_manager()?;
