@@ -698,26 +698,19 @@ impl EncryptedRevision {
 
         // Shuffle the items and save the ordering if we have more than one
         if !chunks.is_empty() {
-            let mut indices = shuffle(&mut chunks);
+            let shuffled_indices = shuffle(&mut chunks);
 
-            // Filter duplicates and construct the indice list.
             let mut uid_indices: HashMap<String, usize> = HashMap::new();
-            chunks = chunks
+            let mut filtered_indices = Vec::with_capacity(chunks.len());
+            chunks.retain(|chunk| {
+                let next_index = uid_indices.len();
+                let index = *uid_indices.entry(chunk.0.clone()).or_insert(next_index);
+                filtered_indices.push(index);
+                index == next_index
+            });
+            let indices: Vec<usize> = shuffled_indices
                 .into_iter()
-                .enumerate()
-                .filter_map(|(i, chunk)| {
-                    let uid = &chunk.0;
-                    match uid_indices.get(uid) {
-                        Some(previous_index) => {
-                            indices[i] = *previous_index;
-                            None
-                        }
-                        None => {
-                            uid_indices.insert(uid.to_string(), i);
-                            Some(chunk)
-                        }
-                    }
-                })
+                .map(|shuffled_index| filtered_indices[shuffled_index])
                 .collect();
 
             // If we have more than one chunk we need to encode the mapping header in the last chunk
@@ -782,12 +775,13 @@ impl EncryptedRevision {
         match indices {
             Some(indices) => {
                 if indices.len() > 1 {
-                    let sorted_chunks: Vec<u8> = indices
-                        .into_iter()
-                        .flat_map(|index| &decrypted_chunks[index])
-                        // FIXME: We shouldn't copy but rather just move from the array
-                        .copied()
-                        .collect::<Vec<u8>>();
+                    let mut sorted_chunks = Vec::new();
+                    for index in indices {
+                        let chunk = decrypted_chunks
+                            .get(index)
+                            .ok_or(Error::Encryption("Got an invalid chunk index"))?;
+                        sorted_chunks.extend_from_slice(chunk);
+                    }
 
                     Ok(sorted_chunks)
                 } else {
@@ -1034,5 +1028,75 @@ impl EncryptedItem {
 
     pub(crate) fn test_chunk_uids(&self) -> Vec<String> {
         self.content.chunks.iter().map(|x| x.0.clone()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ATTEMPTS: usize = 20;
+
+    fn crypto_manager() -> ItemCryptoManager {
+        ItemCryptoManager::new(&[7; SYMMETRIC_KEY_SIZE], CURRENT_VERSION).unwrap()
+    }
+
+    fn assert_round_trips(content: &[u8]) {
+        let crypto_manager = crypto_manager();
+        for _ in 0..ATTEMPTS {
+            let revision =
+                EncryptedRevision::new(&crypto_manager, b"ad", b"meta", content).unwrap();
+            assert_eq!(revision.content(&crypto_manager).unwrap(), content);
+        }
+    }
+
+    #[test]
+    fn repeated_chunks_round_trip() {
+        assert_round_trips(&[0; 300 * 1024]);
+
+        let mut mixed = randombytes(100 * 1024);
+        mixed.extend_from_slice(&[0; 200 * 1024]);
+        mixed.extend_from_slice(&randombytes(100 * 1024));
+        mixed.extend_from_slice(&[0; 200 * 1024]);
+        assert_round_trips(&mixed);
+    }
+
+    #[test]
+    fn repeated_chunks_are_stored_once() {
+        let crypto_manager = crypto_manager();
+        let revision =
+            EncryptedRevision::new(&crypto_manager, b"ad", b"meta", &[0; 300 * 1024]).unwrap();
+        let mut uids: Vec<_> = revision.chunks.iter().map(|chunk| &chunk.0).collect();
+        let stored = uids.len();
+        uids.sort();
+        uids.dedup();
+        assert_eq!(uids.len(), stored);
+    }
+
+    #[test]
+    fn distinct_chunks_round_trip() {
+        assert_round_trips(&randombytes(300 * 1024));
+        assert_round_trips(b"small");
+        assert_round_trips(b"");
+    }
+
+    #[test]
+    fn invalid_chunk_index_is_an_error() {
+        let crypto_manager = crypto_manager();
+        let mut revision =
+            EncryptedRevision::new(&crypto_manager, b"ad", b"meta", &randombytes(300 * 1024))
+                .unwrap();
+        let header = rmp_serde::to_vec_named(&(vec![0usize, revision.chunks.len()],)).unwrap();
+        let hash = to_base64(&crypto_manager.0.calculate_mac(&header).unwrap()).unwrap();
+        let encrypted = crypto_manager
+            .0
+            .encrypt(&buffer_pad(&header).unwrap(), None)
+            .unwrap();
+        *revision.chunks.last_mut().unwrap() = ChunkArrayItem(hash, Some(encrypted));
+
+        assert!(matches!(
+            revision.content(&crypto_manager),
+            Err(Error::Encryption("Got an invalid chunk index"))
+        ));
     }
 }

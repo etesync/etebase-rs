@@ -3,6 +3,9 @@
 ## Unreleased
 ### Features
 
+### Fixes
+* Content with repeated chunks (e.g. over 16 KiB of zeros or repeated text) was saved with wrong chunk indices, so reading it panicked or returned the chunks in the wrong order. Such content is now saved correctly, and an out-of-range chunk index returns an error instead of panicking. Content already saved this way by earlier versions cannot be recovered (#52)
+
 ### Changes
 * The integration tests accept servers that take a dependency without an etag to mean the item was never saved (etesync/server 0.15.1 and later), as well as older servers that reject it with HTTP 422
 
