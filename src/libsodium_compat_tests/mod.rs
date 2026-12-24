@@ -15,12 +15,10 @@ use crate::crypto::{
 };
 use crate::utils::{
     buffer_pad, buffer_pad_fixed, buffer_pad_small, buffer_unpad, buffer_unpad_fixed, from_base64,
-    randombytes_deterministic, to_base64,
+    randombytes_deterministic, randombytes_uniform_with, to_base64,
 };
 
 mod primitives;
-// RANDOMBYTES_UNIFORM can only be checked once randombytes_uniform can be given its random values
-#[allow(dead_code)]
 #[rustfmt::skip]
 mod vectors;
 use vectors::*;
@@ -696,5 +694,16 @@ fn primitive_secretbox() {
             "cipher {}",
             cipher
         );
+    }
+}
+
+#[test]
+#[ignore = "slow; run with --ignored"]
+fn primitive_randombytes_uniform() {
+    for (upper_bound, values, expected) in RANDOMBYTES_UNIFORM {
+        let mut values = values.iter();
+        let r = randombytes_uniform_with(*upper_bound, || *values.next().unwrap());
+        assert_eq!(r, *expected, "upper bound {}", upper_bound);
+        assert!(values.next().is_none(), "upper bound {}", upper_bound);
     }
 }

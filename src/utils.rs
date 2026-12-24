@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: © 2020 Etebase Authors
 // SPDX-License-Identifier: LGPL-2.1-only
 
-use std::convert::TryInto;
-
-use sodiumoxide::{
-    base64,
-    padding::{pad, unpad},
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use chacha20::{
+    cipher::{KeyIvInit, StreamCipher},
+    XChaCha20,
 };
+use subtle::ConstantTimeEq;
 
 use super::error::{Error, Result};
 
@@ -24,6 +24,9 @@ pub const SYMMETRIC_TAG_SIZE: usize = 16; // sodium.crypto_aead_xchacha20poly130
 /// The size of a symmetric encryption nonce
 pub const SYMMETRIC_NONCE_SIZE: usize = 24; // sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
 
+/// The ISO/IEC 7816-4 padding marker, as used by libsodium's sodium_pad
+const PADDING_MARKER: u8 = 0x80;
+
 /// Returns a buffer filled with cryptographically random bytes.
 ///
 /// # Examples
@@ -38,7 +41,9 @@ pub const SYMMETRIC_NONCE_SIZE: usize = 24; // sodium.crypto_aead_xchacha20poly1
 /// assert!(b.is_empty());
 /// ```
 pub fn randombytes(size: usize) -> Vec<u8> {
-    sodiumoxide::randombytes::randombytes(size)
+    let mut ret = vec![0; size];
+    getrandom::fill(&mut ret).expect("Failed getting random bytes from the OS");
+    ret
 }
 
 /// A version of [`randombytes`] that returns a fixed-size array instead of a Vec.
@@ -55,9 +60,30 @@ pub fn randombytes(size: usize) -> Vec<u8> {
 /// let b: [u8; 10] = randombytes_array();
 /// ```
 pub fn randombytes_array<const N: usize>() -> [u8; N] {
-    sodiumoxide::randombytes::randombytes(N)
-        .try_into()
-        .expect("randombytes() returned a Vec with wrong size")
+    let mut ret = [0; N];
+    getrandom::fill(&mut ret).expect("Failed getting random bytes from the OS");
+    ret
+}
+
+/// A uniformly distributed random number in `0..upper_bound`, like libsodium's
+/// randombytes_uniform
+fn randombytes_uniform(upper_bound: u32) -> u32 {
+    randombytes_uniform_with(upper_bound, || u32::from_ne_bytes(randombytes_array()))
+}
+
+/// [`randombytes_uniform`], taking its random values from `random`
+pub(crate) fn randombytes_uniform_with(upper_bound: u32, mut random: impl FnMut() -> u32) -> u32 {
+    if upper_bound < 2 {
+        return 0;
+    }
+    // 2^32 mod upper_bound: rejecting values below it removes the modulo bias
+    let min = upper_bound.wrapping_neg() % upper_bound;
+    loop {
+        let r = random();
+        if r >= min {
+            return r % upper_bound;
+        }
+    }
 }
 
 /// Return a buffer filled with deterministically cryptographically random bytes
@@ -90,11 +116,10 @@ pub fn randombytes_array<const N: usize>() -> [u8; N] {
 /// ```
 pub fn randombytes_deterministic(size: usize, seed: &[u8; 32]) -> Vec<u8> {
     // Not exactly like the sodium randombytes_deterministic but close enough
-    let nonce =
-        sodiumoxide::crypto::stream::xchacha20::Nonce(*b"LibsodiumDRG\0\0\0\0\0\0\0\0\0\0\0\0");
-    let key = sodiumoxide::crypto::stream::xchacha20::Key(*seed);
-
-    sodiumoxide::crypto::stream::xchacha20::stream(size, &nonce, &key)
+    let nonce = b"LibsodiumDRG\0\0\0\0\0\0\0\0\0\0\0\0";
+    let mut ret = vec![0; size];
+    XChaCha20::new(seed.into(), nonce.into()).apply_keystream(&mut ret);
+    ret
 }
 
 /// A constant-time comparison function. Returns `true` if `x` and `y` are equal.
@@ -121,7 +146,7 @@ pub fn randombytes_deterministic(size: usize, seed: &[u8; 32]) -> Vec<u8> {
 /// assert_eq!(Ok(()), validate_password(b"hunter2"));
 /// ```
 pub fn memcmp(x: &[u8], y: &[u8]) -> bool {
-    sodiumoxide::utils::memcmp(x, y)
+    x.len() == y.len() && bool::from(x.ct_eq(y))
 }
 
 /// Converts a Base64 URL encoded string to a Vec of bytes.
@@ -139,10 +164,9 @@ pub fn memcmp(x: &[u8], y: &[u8]) -> bool {
 /// assert_eq!(Ok(b"".to_vec()), from_base64(""));
 /// ```
 pub fn from_base64(string: &StrBase64) -> Result<Vec<u8>> {
-    match base64::decode(string, base64::Variant::UrlSafeNoPadding) {
-        Ok(bytes) => Ok(bytes),
-        Err(_) => Err(Error::Base64("Failed decoding base64 string")),
-    }
+    URL_SAFE_NO_PAD
+        .decode(string)
+        .map_err(|_| Error::Base64("Failed decoding base64 string"))
 }
 
 /// Convert a buffer to a Base64 URL encoded string
@@ -160,7 +184,7 @@ pub fn from_base64(string: &StrBase64) -> Result<Vec<u8>> {
 /// assert_eq!(Ok(""), to_base64(b"").as_deref());
 /// ```
 pub fn to_base64(bytes: &[u8]) -> Result<StringBase64> {
-    Ok(base64::encode(bytes, base64::Variant::UrlSafeNoPadding))
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 /// Fisher–Yates shuffle - an unbiased shuffler
@@ -185,7 +209,7 @@ pub(crate) fn shuffle<T>(a: &mut [T]) -> Vec<usize> {
     let mut shuffled_indices: Vec<usize> = (0..len).collect();
 
     for i in 0..len {
-        let j = i + sodiumoxide::randombytes::randombytes_uniform((len - i) as u32) as usize;
+        let j = i + randombytes_uniform((len - i) as u32) as usize;
         a.swap(i, j);
         shuffled_indices.swap(i, j);
     }
@@ -252,8 +276,7 @@ pub(crate) fn buffer_pad_fixed(buf: &[u8], blocksize: usize) -> Result<Vec<u8>> 
     let padding = len + missing;
     let mut ret = vec![0; padding];
     ret[..len].copy_from_slice(buf);
-
-    pad(&mut ret[..], len, blocksize).map_err(|_| Error::Padding("Failed padding"))?;
+    ret[len] = PADDING_MARKER;
 
     Ok(ret)
 }
@@ -266,10 +289,32 @@ pub(crate) fn buffer_unpad_fixed(buf: &[u8], blocksize: usize) -> Result<Vec<u8>
 
     let mut buf = buf.to_vec();
 
-    let new_len =
-        unpad(&buf[..], len, blocksize).map_err(|_| Error::Padding("Failed unpadding"))?;
+    let new_len = unpad(&buf, blocksize).ok_or(Error::Padding("Failed unpadding"))?;
     buf.truncate(new_len);
     Ok(buf)
+}
+
+/// A port of libsodium's constant-time sodium_unpad. Returns the unpadded length.
+fn unpad(buf: &[u8], blocksize: usize) -> Option<usize> {
+    if blocksize == 0 || buf.len() < blocksize {
+        return None;
+    }
+
+    let mut acc: u8 = 0;
+    let mut valid: u8 = 0;
+    let mut pad_len: usize = 0;
+    for (i, &c) in buf.iter().rev().take(blocksize).enumerate() {
+        let is_barrier = ((usize::from(acc).wrapping_sub(1)
+            & pad_len.wrapping_sub(1)
+            & usize::from(c ^ PADDING_MARKER).wrapping_sub(1))
+            >> 8)
+            & 1;
+        acc |= c;
+        pad_len |= i & is_barrier.wrapping_neg();
+        valid |= is_barrier as u8;
+    }
+
+    (valid == 1).then(|| buf.len() - 1 - pad_len)
 }
 
 /// A trait for serializing and deserializing to MsgPack
@@ -326,6 +371,44 @@ mod tests {
             let padded = super::buffer_pad_fixed(&buf, blocksize).unwrap();
             let unpadded = super::buffer_unpad_fixed(&padded[..], blocksize).unwrap();
             assert_eq!(unpadded, &buf[..]);
+        }
+    }
+
+    #[test]
+    fn randombytes() {
+        assert!(super::randombytes(0).is_empty());
+        let a = super::randombytes(64);
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, super::randombytes(64));
+
+        let b: [u8; 64] = super::randombytes_array();
+        assert_ne!(b, super::randombytes_array::<64>());
+    }
+
+    #[test]
+    fn shuffle() {
+        assert!(super::shuffle::<u8>(&mut []).is_empty());
+
+        let original: Vec<u32> = (0..100).collect();
+        let mut shuffled = original.clone();
+        let indices = super::shuffle(&mut shuffled);
+        assert_ne!(shuffled, original);
+        for (i, &new_index) in indices.iter().enumerate() {
+            assert_eq!(shuffled[new_index], original[i]);
+        }
+        let mut sorted = shuffled;
+        sorted.sort_unstable();
+        assert_eq!(sorted, original);
+
+        let mut counts = std::collections::HashMap::new();
+        for _ in 0..60_000 {
+            let mut items = [0, 1, 2];
+            super::shuffle(&mut items);
+            *counts.entry(items).or_insert(0u32) += 1;
+        }
+        assert_eq!(counts.len(), 6);
+        for count in counts.values() {
+            assert!((9_000..=11_000).contains(count), "{:?}", counts);
         }
     }
 }
