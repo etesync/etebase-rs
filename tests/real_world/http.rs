@@ -9,61 +9,20 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use etebase::utils::{from_base64, to_base64};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq)]
+use super::b64;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Exchange {
     pub method: String,
     pub path: String,
     pub auth: String,
+    #[serde(with = "b64")]
     pub body: Vec<u8>,
     pub status: u16,
+    #[serde(with = "b64")]
     pub response: Vec<u8>,
-}
-
-impl Exchange {
-    pub fn to_line(&self) -> String {
-        format!(
-            "{} {} {} {} {} {}",
-            self.method,
-            self.path,
-            encode(self.auth.as_bytes()),
-            encode(&self.body),
-            self.status,
-            encode(&self.response)
-        )
-    }
-
-    pub fn from_fields(fields: &[&str]) -> Self {
-        match fields {
-            [method, path, auth, body, status, response] => Self {
-                method: method.to_string(),
-                path: path.to_string(),
-                auth: String::from_utf8(decode(auth)).unwrap(),
-                body: decode(body),
-                status: status.parse().unwrap(),
-                response: decode(response),
-            },
-            _ => panic!("Bad exchange: {:?}", fields),
-        }
-    }
-}
-
-/// Base64 that can't be empty, so that it can be split on whitespace
-pub fn encode(buf: &[u8]) -> String {
-    if buf.is_empty() {
-        ".".to_owned()
-    } else {
-        to_base64(buf).unwrap()
-    }
-}
-
-pub fn decode(s: &str) -> Vec<u8> {
-    if s == "." {
-        vec![]
-    } else {
-        from_base64(s).unwrap()
-    }
 }
 
 struct Request {
@@ -284,7 +243,7 @@ pub fn replay(exchanges: &[Exchange]) -> String {
                     "No recorded exchange for {} {} with body {}",
                     request.method,
                     request.path,
-                    encode(&request.body)
+                    etebase::utils::to_base64(&request.body).unwrap()
                 )
                 .into_bytes(),
             ),

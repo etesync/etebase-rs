@@ -1,15 +1,14 @@
 // SPDX-FileCopyrightText: © 2020 Etebase Authors
 // SPDX-License-Identifier: LGPL-2.1-only
 
-//! Reads data that an older etebase wrote, through the public API, and checks that it decrypts to
-//! what was put in: logging in with a password, collections, items and their revisions, chunked
-//! content, sharing, saved sessions and cached objects.
+//! Reads data that etebase wrote, possibly an older version or another implementation, through the
+//! public API, and checks that it decrypts to what was put in: logging in with a password,
+//! collections, items and their revisions, chunked content, sharing, saved sessions and cached
+//! objects.
 //!
-//! `real_world/recording.txt` was written by `real_world/generate.rs` against a test server, using
-//! the last libsodium (sodiumoxide) based version (804e450) with the fix for repeated chunks
-//! (0c6ec4d) applied, as without it that version can't read back such content. It holds the
-//! server's responses to the reads below, which are replayed here without a server, and the saved
-//! sessions and caches.
+//! Each directory in `test-vectors/recordings` is a recording, described in
+//! `test-vectors/README.md`. It holds a server's responses to the reads below, which are replayed
+//! here without a server, and saved sessions and caches. `real_world/generate.rs` writes one.
 
 mod common;
 
@@ -18,372 +17,364 @@ mod generate;
 #[path = "real_world/http.rs"]
 mod http;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use etebase::error::Result;
-use etebase::utils::{randombytes_deterministic, MsgPackSerilization};
 use etebase::{Account, Client, Collection, CollectionAccessLevel, Item, ItemMetadata};
 use etebase::{FetchOptions, PrefetchOption};
 
-use http::{decode, Exchange};
+use http::Exchange;
 
 const CLIENT_NAME: &str = "etebase-tests";
 
-const ALICE: &str = "alice";
-const BOB: &str = "bob";
+pub mod b64 {
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
 
-const COLLECTION_TYPES: [&str; 3] = ["etebase.vcard", "etebase.vevent", "etebase.md.note"];
-
-fn random(len: usize, seed: u8) -> Vec<u8> {
-    let mut key = [0; 32];
-    key[0] = seed;
-    randombytes_deterministic(len, &key)
-}
-
-fn named(name: &str) -> ItemMetadata {
-    ItemMetadata::new().set_name(Some(name)).clone()
-}
-
-pub struct CollectionSpec {
-    pub col_type: &'static str,
-    pub owner: &'static str,
-    pub meta: ItemMetadata,
-    pub content: Vec<u8>,
-    /// Metadata and content before the last update
-    pub history: Vec<(ItemMetadata, Vec<u8>)>,
-    pub deleted: bool,
-    pub items: &'static [&'static str],
-}
-
-pub const COLLECTIONS: [&str; 4] = ["contacts", "calendar", "deleted-collection", "bob-notes"];
-
-pub fn collection_spec(key: &str) -> CollectionSpec {
-    match key {
-        "contacts" => CollectionSpec {
-            col_type: "etebase.vcard",
-            owner: ALICE,
-            meta: ItemMetadata::new()
-                .set_name(Some("Contacts"))
-                .set_description(Some("Shared with Bob"))
-                .set_color(Some("#00ff00"))
-                .set_mtime(Some(1_700_000_000_000))
-                .clone(),
-            content: b"Collection content".to_vec(),
-            history: vec![],
-            deleted: false,
-            items: &[
-                "contacts/empty",
-                "contacts/small",
-                "contacts/unicode",
-                "contacts/large",
-                "contacts/repeated",
-                "contacts/edited",
-                "contacts/deleted",
-                "contacts/raw-meta",
-                "contacts/from-bob",
-            ],
-        },
-        "calendar" => CollectionSpec {
-            col_type: "etebase.vevent",
-            owner: ALICE,
-            meta: ItemMetadata::new()
-                .set_item_type(Some("calendar"))
-                .set_name(Some("Calendar"))
-                .clone(),
-            content: random(1000, 1),
-            history: vec![(named("Calendar draft"), vec![])],
-            deleted: false,
-            items: &["calendar/event"],
-        },
-        "deleted-collection" => CollectionSpec {
-            col_type: "etebase.md.note",
-            owner: ALICE,
-            meta: named("Deleted collection"),
-            content: b"Deleted collection content".to_vec(),
-            history: vec![],
-            deleted: true,
-            items: &[],
-        },
-        "bob-notes" => CollectionSpec {
-            col_type: "etebase.md.note",
-            owner: BOB,
-            meta: named("Bob's notes"),
-            content: vec![],
-            history: vec![],
-            deleted: false,
-            items: &["bob-notes/note"],
-        },
-        _ => panic!("Unknown collection {}", key),
+    pub fn serialize<S: Serializer>(buf: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&etebase::utils::to_base64(buf).unwrap())
     }
-}
 
-/// Who can see a collection once all invitations are accepted
-pub fn access_level(collection: &str, role: &str) -> Option<CollectionAccessLevel> {
-    match (collection, role) {
-        (_, role) if collection_spec(collection).owner == role => {
-            Some(CollectionAccessLevel::Admin)
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        etebase::utils::from_base64(&String::deserialize(d)?)
+            .map_err(|err| D::Error::custom(format!("{:?}", err)))
+    }
+
+    pub mod option {
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(buf: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+            match buf {
+                Some(buf) => super::serialize(buf, s),
+                None => s.serialize_none(),
+            }
         }
-        ("contacts", BOB) => Some(CollectionAccessLevel::ReadWrite),
-        ("calendar", BOB) => Some(CollectionAccessLevel::ReadOnly),
-        _ => None,
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+            #[derive(Deserialize)]
+            struct Wrapper(#[serde(with = "super")] Vec<u8>);
+            Ok(Option::<Wrapper>::deserialize(d)?.map(|x| x.0))
+        }
     }
 }
 
-pub struct ItemSpec {
-    pub author: &'static str,
-    pub meta: Vec<u8>,
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub enum AccessLevel {
+    Admin,
+    ReadWrite,
+    ReadOnly,
+}
+
+impl From<CollectionAccessLevel> for AccessLevel {
+    fn from(x: CollectionAccessLevel) -> Self {
+        match x {
+            CollectionAccessLevel::Admin => Self::Admin,
+            CollectionAccessLevel::ReadWrite => Self::ReadWrite,
+            CollectionAccessLevel::ReadOnly => Self::ReadOnly,
+        }
+    }
+}
+
+impl From<AccessLevel> for CollectionAccessLevel {
+    fn from(x: AccessLevel) -> Self {
+        match x {
+            AccessLevel::Admin => Self::Admin,
+            AccessLevel::ReadWrite => Self::ReadWrite,
+            AccessLevel::ReadOnly => Self::ReadOnly,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct User {
+    pub username: String,
+    pub password: String,
+    #[serde(with = "b64")]
+    pub pubkey: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Invitation {
+    pub collection: String,
+    pub from: String,
+    pub to: String,
+    pub access_level: AccessLevel,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CollectionData {
+    pub name: String,
+    pub uid: String,
+    #[serde(rename = "type")]
+    pub col_type: String,
+    pub owner: String,
+    pub access: BTreeMap<String, AccessLevel>,
+    pub meta: ItemMetadata,
+    #[serde(with = "b64")]
+    pub meta_raw: Vec<u8>,
+    #[serde(with = "b64")]
     pub content: Vec<u8>,
-    /// Metadata and content of the earlier revisions, oldest first
-    pub history: Vec<(Vec<u8>, Vec<u8>)>,
+    pub deleted: bool,
+    pub items: Vec<ItemData>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ItemData {
+    pub name: String,
+    pub uid: String,
+    pub author: String,
+    pub meta: Option<ItemMetadata>,
+    #[serde(with = "b64")]
+    pub meta_raw: Vec<u8>,
+    #[serde(with = "b64")]
+    pub content: Vec<u8>,
+    pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisions: Option<Vec<Revision>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunks: Option<usize>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
+pub struct Revision {
+    #[serde(with = "b64")]
+    pub meta_raw: Vec<u8>,
+    #[serde(with = "b64")]
+    pub content: Vec<u8>,
     pub deleted: bool,
 }
 
-fn meta_raw(meta: &ItemMetadata) -> Vec<u8> {
-    meta.to_msgpack().unwrap()
+#[derive(Serialize, Deserialize)]
+pub struct Scenario {
+    pub generated_by: String,
+    pub collection_types: Vec<String>,
+    pub users: BTreeMap<String, User>,
+    pub invitations: Vec<Invitation>,
+    pub collections: Vec<CollectionData>,
 }
 
-/// Metadata that isn't an `ItemMetadata`: {"kind": "custom", "n": 42}
-const RAW_META: &[u8] = b"\x82\xa4kind\xa6custom\xa1n\x2a";
+impl Scenario {
+    fn collection(&self, uid: &str) -> &CollectionData {
+        self.collections
+            .iter()
+            .find(|x| x.uid == uid)
+            .unwrap_or_else(|| panic!("Unknown collection {}", uid))
+    }
 
-pub fn item_spec(key: &str) -> ItemSpec {
-    let item = |meta: ItemMetadata, content: Vec<u8>| ItemSpec {
-        author: ALICE,
-        meta: meta_raw(&meta),
-        content,
-        history: vec![],
-        deleted: false,
-    };
-    match key {
-        "contacts/empty" => item(named("Empty"), vec![]),
-        "contacts/small" => item(
-            ItemMetadata::new()
-                .set_item_type(Some("text/vcard"))
-                .set_name(Some("Small"))
-                .set_mtime(Some(1_700_000_000_123))
-                .set_description(Some("A small item"))
-                .set_color(Some("#ff000080"))
-                .clone(),
-            b"BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Alice\r\nEND:VCARD\r\n".to_vec(),
-        ),
-        "contacts/unicode" => item(
-            ItemMetadata::new()
-                .set_name(Some("Ünïcødé 名前 🎉"))
-                .set_description(Some("שלום"))
-                .clone(),
-            "Ünïcødé 名前 🎉 שלום".as_bytes().to_vec(),
-        ),
-        // Content over 16 KiB is split into chunks, which are stored shuffled
-        "contacts/large" => item(named("Large"), random(40_000, 4)),
-        // Chunks end where the rolling checksum matches, which these ten bytes make it do after the
-        // zeros. Repeating them gives repeated chunks, which are stored once.
-        "contacts/repeated" => item(
-            named("Repeated"),
-            [vec![0; 1 << 14], vec![185; 10]].concat().repeat(4),
-        ),
-        "contacts/edited" => ItemSpec {
-            history: vec![
-                (meta_raw(&named("Edited v1")), b"v1".to_vec()),
-                (meta_raw(&named("Edited v2")), b"Second version".to_vec()),
-            ],
-            ..item(named("Edited v3"), random(2000, 6))
-        },
-        "contacts/deleted" => ItemSpec {
-            deleted: true,
-            ..item(named("Deleted"), b"Deleted content".to_vec())
-        },
-        "contacts/raw-meta" => ItemSpec {
-            meta: RAW_META.to_vec(),
-            ..item(ItemMetadata::new(), b"Raw metadata".to_vec())
-        },
-        "contacts/from-bob" => ItemSpec {
-            author: BOB,
-            ..item(named("Added by Bob"), b"Written by a member".to_vec())
-        },
-        "calendar/event" => item(
-            ItemMetadata::new()
-                .set_item_type(Some("text/calendar"))
-                .set_name(Some("Event"))
-                .clone(),
-            b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec(),
-        ),
-        "bob-notes/note" => ItemSpec {
-            author: BOB,
-            ..item(named("Note"), b"# Bob's note".to_vec())
-        },
-        _ => panic!("Unknown item {}", key),
+    fn item(&self, uid: &str) -> &ItemData {
+        self.collections
+            .iter()
+            .flat_map(|x| &x.items)
+            .find(|x| x.uid == uid)
+            .unwrap_or_else(|| panic!("Unknown item {}", uid))
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Session {
-    pub role: String,
+    pub user: String,
+    #[serde(with = "b64::option")]
     pub encryption_key: Option<Vec<u8>>,
     pub saved: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheKind {
+    Collection,
+    Item,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Cached {
-    pub role: String,
-    pub kind: String,
-    pub col_uid: String,
+    pub user: String,
+    pub kind: CacheKind,
+    pub collection_uid: String,
     pub with_content: bool,
+    #[serde(with = "b64")]
     pub data: Vec<u8>,
 }
 
-#[derive(Default)]
 pub struct Recording {
-    pub users: HashMap<String, (String, String)>,
-    pub pubkeys: HashMap<String, Vec<u8>>,
-    /// uid to key, for collections and items
-    pub keys: HashMap<String, String>,
+    pub scenario: Scenario,
     pub sessions: Vec<Session>,
     pub caches: Vec<Cached>,
     pub exchanges: Vec<Exchange>,
 }
 
+const SCENARIO_FILE: &str = "scenario.json";
+const SESSIONS_FILE: &str = "sessions.json";
+const CACHES_FILE: &str = "caches.json";
+const HTTP_FILE: &str = "http.json";
+
+fn recordings_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/recordings")
+}
+
+fn read_json<T: DeserializeOwned>(dir: &Path, name: &str) -> T {
+    let path = dir.join(name);
+    let data = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+        panic!(
+            "{}: {} (is the submodule checked out?)",
+            path.display(),
+            err
+        )
+    });
+    serde_json::from_str(&data).unwrap_or_else(|err| panic!("{}: {}", path.display(), err))
+}
+
+fn write_json<T: Serialize>(dir: &Path, name: &str, value: &T) {
+    let data = serde_json::to_string_pretty(value).unwrap() + "\n";
+    std::fs::write(dir.join(name), data).unwrap();
+}
+
 impl Recording {
-    fn load() -> Self {
-        let mut ret = Self::default();
-        for line in include_str!("real_world/recording.txt").lines() {
-            let fields: Vec<&str> = line.split(' ').collect();
-            match fields.as_slice() {
-                ["user", role, username, password] => {
-                    let password = String::from_utf8(decode(password)).unwrap();
-                    ret.users
-                        .insert(role.to_string(), (username.to_string(), password));
-                }
-                ["pubkey", role, pubkey] => {
-                    ret.pubkeys.insert(role.to_string(), decode(pubkey));
-                }
-                ["uid", uid, key] => {
-                    ret.keys.insert(uid.to_string(), key.to_string());
-                }
-                ["session", role, key, saved] => ret.sessions.push(Session {
-                    role: role.to_string(),
-                    encryption_key: (*key != ".").then(|| decode(key)),
-                    saved: saved.to_string(),
-                }),
-                ["cache", role, kind, col_uid, with_content, data] => ret.caches.push(Cached {
-                    role: role.to_string(),
-                    kind: kind.to_string(),
-                    col_uid: col_uid.to_string(),
-                    with_content: *with_content == "1",
-                    data: decode(data),
-                }),
-                ["http", rest @ ..] => ret.exchanges.push(Exchange::from_fields(rest)),
-                _ => panic!("Bad line: {}", line),
-            }
+    fn load(dir: &Path) -> Self {
+        Self {
+            scenario: read_json(dir, SCENARIO_FILE),
+            sessions: read_json(dir, SESSIONS_FILE),
+            caches: read_json(dir, CACHES_FILE),
+            exchanges: read_json(dir, HTTP_FILE),
         }
-        ret
     }
 
-    fn key(&self, uid: &str) -> &str {
-        self.keys
-            .get(uid)
-            .unwrap_or_else(|| panic!("Unknown uid {}", uid))
+    fn save(&self, dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        write_json(dir, SCENARIO_FILE, &self.scenario);
+        write_json(dir, SESSIONS_FILE, &self.sessions);
+        write_json(dir, CACHES_FILE, &self.caches);
+        write_json(dir, HTTP_FILE, &self.exchanges);
     }
 
-    fn uid(&self, key: &str) -> &str {
-        self.keys
-            .iter()
-            .find(|(_, x)| *x == key)
-            .unwrap_or_else(|| panic!("No uid for {}", key))
-            .0
+    fn all() -> Vec<(String, Self)> {
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(recordings_dir())
+            .expect("test-vectors/recordings is missing; is the submodule checked out?")
+            .map(|x| x.unwrap().path())
+            .filter(|x| x.is_dir())
+            .collect();
+        dirs.sort();
+        assert!(!dirs.is_empty());
+        dirs.into_iter()
+            .map(|dir| {
+                let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+                (name, Self::load(&dir))
+            })
+            .collect()
     }
 }
 
-fn check_collection(rec: &Recording, role: &str, col: &Collection) -> Result<()> {
-    let key = rec.key(col.uid());
-    let spec = collection_spec(key);
-    assert!(col.verify()?, "{}", key);
-    assert_eq!(col.collection_type()?, spec.col_type, "{}", key);
-    assert_eq!(col.meta()?, spec.meta, "{}", key);
-    assert_eq!(col.meta_raw()?, meta_raw(&spec.meta), "{}", key);
-    assert_eq!(col.content()?, spec.content, "{}", key);
-    assert_eq!(col.is_deleted(), spec.deleted, "{}", key);
-    assert_eq!(Some(col.access_level()), access_level(key, role), "{}", key);
+fn check_collection(sc: &Scenario, user: &str, col: &Collection) -> Result<()> {
+    let spec = sc.collection(col.uid());
+    let name = &spec.name;
+    assert!(col.verify()?, "{}", name);
+    assert_eq!(col.collection_type()?, spec.col_type, "{}", name);
+    assert_eq!(col.meta()?, spec.meta, "{}", name);
+    assert_eq!(col.meta_raw()?, spec.meta_raw, "{}", name);
+    assert_eq!(col.content()?, spec.content, "{}", name);
+    assert_eq!(col.is_deleted(), spec.deleted, "{}", name);
+    assert_eq!(
+        Some(AccessLevel::from(col.access_level())),
+        spec.access.get(user).copied(),
+        "{}",
+        name
+    );
     let item = col.item()?;
     assert_eq!(item.uid(), col.uid());
-    assert_eq!(item.meta_raw()?, col.meta_raw()?);
+    assert_eq!(item.meta_raw()?, spec.meta_raw);
     assert_eq!(item.content()?, spec.content);
     Ok(())
 }
 
-fn check_item(rec: &Recording, item: &Item) -> Result<()> {
-    let key = rec.key(item.uid());
-    let spec = item_spec(key);
-    assert!(item.verify()?, "{}", key);
-    assert_eq!(item.meta_raw()?, spec.meta, "{}", key);
-    if spec.meta != RAW_META {
-        assert_eq!(meta_raw(&item.meta()?), spec.meta, "{}", key);
+fn check_item(sc: &Scenario, item: &Item) -> Result<()> {
+    let spec = sc.item(item.uid());
+    let name = &spec.name;
+    assert!(item.verify()?, "{}", name);
+    assert_eq!(item.meta_raw()?, spec.meta_raw, "{}", name);
+    if let Some(meta) = &spec.meta {
+        assert_eq!(item.meta()?, *meta, "{}", name);
     }
-    assert!(!item.is_missing_content(), "{}", key);
-    assert_eq!(item.content()?, spec.content, "{}", key);
-    assert_eq!(item.is_deleted(), spec.deleted, "{}", key);
-    if key == "contacts/repeated" {
-        // Five chunks, three of them the same, plus the one holding their order
-        assert_eq!(etebase::test_helpers::chunk_uids(item).len(), 4);
+    assert!(!item.is_missing_content(), "{}", name);
+    assert_eq!(item.content()?, spec.content, "{}", name);
+    assert_eq!(item.is_deleted(), spec.deleted, "{}", name);
+    if let Some(chunks) = spec.chunks {
+        assert_eq!(
+            etebase::test_helpers::chunk_uids(item).len(),
+            chunks,
+            "{}",
+            name
+        );
     }
     Ok(())
+}
+
+fn sorted<'a>(uids: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut ret: Vec<_> = uids.collect();
+    ret.sort_unstable();
+    ret
 }
 
 /// The collections and items that were read, for caching
 pub type Read = Vec<(Collection, Vec<Item>)>;
 
-/// Read and check everything `role` has access to. Bob first accepts the pending invitation.
-pub fn read_account(rec: &Recording, role: &str, account: &Account) -> Result<Read> {
+/// Read and check everything `user` has access to, accepting their pending invitations first
+pub fn read_account(sc: &Scenario, user: &str, account: &Account) -> Result<Read> {
     let col_mgr = account.collection_manager()?;
     let invitation_mgr = account.invitation_manager()?;
-    assert_eq!(invitation_mgr.pubkey(), rec.pubkeys[role]);
+    assert_eq!(invitation_mgr.pubkey(), sc.users[user].pubkey);
 
     let incoming = invitation_mgr.list_incoming(None)?;
-    if role == BOB {
-        assert_eq!(incoming.data().len(), 1);
-        let invitation = &incoming.data()[0];
-        assert_eq!(rec.key(invitation.collection()), "calendar");
-        assert_eq!(invitation.access_level(), CollectionAccessLevel::ReadOnly);
+    let expected: Vec<&Invitation> = sc.invitations.iter().filter(|x| x.to == user).collect();
+    assert_eq!(incoming.data().len(), expected.len());
+    for invitation in incoming.data() {
+        let collection = &sc.collection(invitation.collection()).name;
+        let spec = expected
+            .iter()
+            .find(|x| x.collection == *collection)
+            .unwrap_or_else(|| panic!("Unexpected invitation to {}", collection));
+        let from = &sc.users[&spec.from];
         assert_eq!(
-            invitation.sender_username(),
-            Some(rec.users[ALICE].0.as_str())
+            AccessLevel::from(invitation.access_level()),
+            spec.access_level
         );
-        assert_eq!(invitation.sender_pubkey(), rec.pubkeys[ALICE]);
+        assert_eq!(invitation.sender_username(), Some(from.username.as_str()));
+        assert_eq!(invitation.sender_pubkey(), from.pubkey);
         invitation_mgr.accept(invitation)?;
-    } else {
-        assert!(incoming.data().is_empty());
     }
 
-    let visible: Vec<&str> = COLLECTIONS
+    let visible: Vec<&CollectionData> = sc
+        .collections
         .iter()
-        .copied()
-        .filter(|key| access_level(key, role).is_some())
+        .filter(|x| x.access.contains_key(user))
         .collect();
 
-    let listed = col_mgr.list_multi(COLLECTION_TYPES, None)?;
+    let listed = col_mgr.list_multi(sc.collection_types.iter().map(String::as_str), None)?;
     for col in listed.data() {
-        check_collection(rec, role, col)?;
+        check_collection(sc, user, col)?;
     }
-    let mut listed: Vec<&str> = listed.data().iter().map(|x| rec.key(x.uid())).collect();
-    listed.sort_unstable();
-    let mut expected = visible.clone();
-    expected.sort_unstable();
-    assert_eq!(listed, expected);
+    assert_eq!(
+        sorted(listed.data().iter().map(|x| x.uid())),
+        sorted(visible.iter().map(|x| x.uid.as_str()))
+    );
 
     let mut ret = vec![];
-    for key in visible {
-        let spec = collection_spec(key);
-        let col = col_mgr.fetch(rec.uid(key), None)?;
-        check_collection(rec, role, &col)?;
+    for spec in visible {
+        let col = col_mgr.fetch(&spec.uid, None)?;
+        check_collection(sc, user, &col)?;
         let it_mgr = col_mgr.item_manager(&col)?;
 
         let mut items = vec![];
         if !spec.deleted {
             let listed = it_mgr.list(None)?;
             for item in listed.data() {
-                check_item(rec, item)?;
+                check_item(sc, item)?;
             }
-            let mut keys: Vec<&str> = listed.data().iter().map(|x| rec.key(x.uid())).collect();
-            keys.sort_unstable();
-            let mut expected = spec.items.to_vec();
-            expected.sort_unstable();
-            assert_eq!(keys, expected);
+            assert_eq!(
+                sorted(listed.data().iter().map(|x| x.uid())),
+                sorted(spec.items.iter().map(|x| x.uid.as_str()))
+            );
 
             let prefetch = PrefetchOption::Medium;
             let options = FetchOptions::new().prefetch(&prefetch);
@@ -391,29 +382,25 @@ pub fn read_account(rec: &Recording, role: &str, account: &Account) -> Result<Re
                 if item.is_missing_content() {
                     it_mgr.download_content(&mut item)?;
                 }
-                check_item(rec, &item)?;
+                check_item(sc, &item)?;
             }
 
             for item in listed.data() {
-                let item_spec = item_spec(rec.key(item.uid()));
-                if !item_spec.history.is_empty() || item_spec.deleted {
-                    let revisions: Vec<(Vec<u8>, Vec<u8>, bool)> = it_mgr
+                let item_spec = sc.item(item.uid());
+                if let Some(expected) = &item_spec.revisions {
+                    let revisions: Vec<Revision> = it_mgr
                         .item_revisions(item, None)?
                         .data()
                         .iter()
-                        .map(|x| Ok((x.meta_raw()?, x.content()?, x.is_deleted())))
+                        .map(|x| {
+                            Ok(Revision {
+                                meta_raw: x.meta_raw()?,
+                                content: x.content()?,
+                                deleted: x.is_deleted(),
+                            })
+                        })
                         .collect::<Result<_>>()?;
-                    let mut expected: Vec<_> = item_spec
-                        .history
-                        .iter()
-                        .map(|(meta, content)| (meta.clone(), content.clone(), false))
-                        .collect();
-                    expected.push((item_spec.meta.clone(), item_spec.content.clone(), false));
-                    if item_spec.deleted {
-                        expected.push((item_spec.meta.clone(), item_spec.content.clone(), true));
-                    }
-                    expected.reverse();
-                    assert_eq!(revisions, expected, "{}", rec.key(item.uid()));
+                    assert_eq!(revisions, *expected, "{}", item_spec.name);
                 }
             }
             items = listed.data().clone();
@@ -424,57 +411,57 @@ pub fn read_account(rec: &Recording, role: &str, account: &Account) -> Result<Re
     Ok(ret)
 }
 
-fn replay_client(rec: &Recording) -> Result<Client> {
-    Client::new(CLIENT_NAME, &http::replay(&rec.exchanges))
-}
-
-fn login_and_read(role: &str) -> Result<()> {
+#[test]
+fn login_and_read() -> Result<()> {
     etebase::init()?;
-    let rec = Recording::load();
-    let (username, password) = &rec.users[role];
-    let account = Account::login(replay_client(&rec)?, username, password)?;
-    read_account(&rec, role, &account)?;
+    for (name, rec) in Recording::all() {
+        for (user, spec) in &rec.scenario.users {
+            println!("{}: {}", name, user);
+            let client = Client::new(CLIENT_NAME, &http::replay(&rec.exchanges))?;
+            let account = Account::login(client, &spec.username, &spec.password)?;
+            read_account(&rec.scenario, user, &account)?;
+        }
+    }
     Ok(())
-}
-
-#[test]
-fn alice_logs_in_and_reads() -> Result<()> {
-    login_and_read(ALICE)
-}
-
-#[test]
-fn bob_accepts_and_reads_shared() -> Result<()> {
-    login_and_read(BOB)
 }
 
 #[test]
 fn saved_sessions_and_caches() -> Result<()> {
     etebase::init()?;
-    let rec = Recording::load();
-    for session in &rec.sessions {
-        let client = Client::new(CLIENT_NAME, "http://127.0.0.1:1/")?;
-        let account = Account::restore(client, &session.saved, session.encryption_key.as_deref())?;
-        assert_eq!(
-            account.invitation_manager()?.pubkey(),
-            rec.pubkeys[&session.role]
-        );
-        let col_mgr = account.collection_manager()?;
+    for (name, rec) in Recording::all() {
+        let sc = &rec.scenario;
+        assert!(!rec.sessions.is_empty(), "{}", name);
+        for session in &rec.sessions {
+            println!("{}: {}", name, session.user);
+            let client = Client::new(CLIENT_NAME, "http://127.0.0.1:1/")?;
+            let account =
+                Account::restore(client, &session.saved, session.encryption_key.as_deref())?;
+            assert_eq!(
+                account.invitation_manager()?.pubkey(),
+                sc.users[&session.user].pubkey
+            );
+            let col_mgr = account.collection_manager()?;
 
-        let mut cols = HashMap::new();
-        let mut checked = 0;
-        for cached in rec.caches.iter().filter(|x| x.role == session.role) {
-            if cached.kind == "collection" {
-                let col = col_mgr.cache_load(&cached.data)?;
-                check_collection(&rec, &session.role, &col)?;
-                cols.insert(col.uid().to_owned(), col);
-            } else {
-                let it_mgr = col_mgr.item_manager(&cols[&cached.col_uid])?;
-                let item = it_mgr.cache_load(&cached.data)?;
-                check_item(&rec, &item)?;
+            let mut cols = HashMap::new();
+            let mut checked = 0;
+            for cached in rec.caches.iter().filter(|x| x.user == session.user) {
+                match cached.kind {
+                    CacheKind::Collection => {
+                        let col = col_mgr.cache_load(&cached.data)?;
+                        assert_eq!(col.uid(), cached.collection_uid);
+                        check_collection(sc, &session.user, &col)?;
+                        cols.insert(col.uid().to_owned(), col);
+                    }
+                    CacheKind::Item => {
+                        let it_mgr = col_mgr.item_manager(&cols[&cached.collection_uid])?;
+                        let item = it_mgr.cache_load(&cached.data)?;
+                        check_item(sc, &item)?;
+                    }
+                }
+                checked += 1;
             }
-            checked += 1;
+            assert!(checked > 0, "{}: {}", name, session.user);
         }
-        assert!(checked > 0);
     }
     Ok(())
 }

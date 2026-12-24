@@ -36,6 +36,12 @@ To build:
 $ cargo build
 ```
 
+The compatibility tests read their data from the [etebase-test-vectors](https://github.com/etesync/etebase-test-vectors) submodule, so check it out first:
+
+```shell
+git submodule update --init
+```
+
 To test, run the `etesync/test-server` image using the latest version, e.g.,
 
 ```shell
