@@ -5,8 +5,6 @@
 //! implementation, so that data written by older versions stays readable. `vectors.rs` was
 //! written by `generate.rs`, which needed sodiumoxide and was removed with it; check out the commit
 //! that added it to run it.
-//!
-//! Ignored by default because of the cost of argon2; run with `cargo test -- --ignored`.
 
 use std::convert::TryInto;
 
@@ -128,7 +126,6 @@ fn crypto_manager(v: &CryptoManagerVector) -> CryptoManager {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn argon2_derive_key() {
     crate::init().unwrap();
 
@@ -145,7 +142,6 @@ fn argon2_derive_key() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn crypto_manager_key_derivation() {
     crate::init().unwrap();
 
@@ -181,7 +177,6 @@ fn crypto_manager_key_derivation() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn crypto_manager_deterministic_encryption() {
     crate::init().unwrap();
 
@@ -202,7 +197,6 @@ fn crypto_manager_deterministic_encryption() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn crypto_manager_decrypt() {
     crate::init().unwrap();
 
@@ -225,7 +219,6 @@ fn crypto_manager_decrypt() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn crypto_manager_decrypt_detached() {
     crate::init().unwrap();
 
@@ -254,7 +247,6 @@ fn crypto_manager_decrypt_detached() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn crypto_manager_round_trip() {
     crate::init().unwrap();
 
@@ -280,7 +272,6 @@ fn crypto_manager_round_trip() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn crypto_mac() {
     crate::init().unwrap();
 
@@ -304,7 +295,6 @@ fn crypto_mac() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn fingerprint() {
     crate::init().unwrap();
 
@@ -314,7 +304,6 @@ fn fingerprint() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn login_crypto_manager() {
     crate::init().unwrap();
 
@@ -329,7 +318,6 @@ fn login_crypto_manager() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn box_keypairs() {
     crate::init().unwrap();
 
@@ -351,7 +339,6 @@ fn box_keypairs() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn box_decrypt() {
     crate::init().unwrap();
 
@@ -378,7 +365,6 @@ fn box_decrypt() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn box_top_bit_pubkeys() {
     crate::init().unwrap();
 
@@ -396,7 +382,6 @@ fn box_top_bit_pubkeys() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn randombytes_deterministic_stream() {
     crate::init().unwrap();
 
@@ -407,7 +392,6 @@ fn randombytes_deterministic_stream() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn base64() {
     crate::init().unwrap();
 
@@ -426,7 +410,6 @@ fn base64() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn padding() {
     crate::init().unwrap();
 
@@ -502,7 +485,6 @@ fn unpad_len(input: &[u8], blocksize: usize) -> Option<usize> {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn unpadding() {
     crate::init().unwrap();
 
@@ -573,7 +555,6 @@ fn opt_b64(x: Option<&str>) -> Option<Vec<u8>> {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn primitive_generichash() {
     crate::init().unwrap();
 
@@ -591,7 +572,6 @@ fn primitive_generichash() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn primitive_kdf() {
     crate::init().unwrap();
 
@@ -608,7 +588,6 @@ fn primitive_kdf() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn primitive_aead() {
     crate::init().unwrap();
 
@@ -665,7 +644,6 @@ fn primitive_aead() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn primitive_box_beforenm() {
     crate::init().unwrap();
 
@@ -676,7 +654,6 @@ fn primitive_box_beforenm() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn primitive_secretbox() {
     crate::init().unwrap();
 
@@ -700,7 +677,6 @@ fn primitive_secretbox() {
 }
 
 #[test]
-#[ignore = "slow; run with --ignored"]
 fn primitive_randombytes_uniform() {
     for (upper_bound, values, expected) in RANDOMBYTES_UNIFORM {
         let mut values = values.iter();
