@@ -4,6 +4,7 @@
 ### Features
 
 ### Changes
+* The integration tests accept servers that take a dependency without an etag to mean the item was never saved (etesync/server 0.15.1 and later), as well as older servers that reject it with HTTP 422
 
 ## Version 0.7.0
 ### Features
