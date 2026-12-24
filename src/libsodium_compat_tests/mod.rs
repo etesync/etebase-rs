@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: LGPL-2.1-only
 
 //! Checks the crypto code against values recorded from the original libsodium (sodiumoxide)
-//! implementation, so that data written by older versions stays readable. `vectors.rs` is
-//! written by `generate.rs`.
+//! implementation, so that data written by older versions stays readable. `vectors.rs` was
+//! written by `generate.rs`, which needed sodiumoxide and was removed with it; check out the commit
+//! that added it to run it.
 //!
 //! Ignored by default because of the cost of argon2; run with `cargo test -- --ignored`.
 
@@ -17,7 +18,6 @@ use crate::utils::{
     randombytes_deterministic, to_base64,
 };
 
-mod generate;
 mod primitives;
 // RANDOMBYTES_UNIFORM can only be checked once randombytes_uniform can be given its random values
 #[allow(dead_code)]
