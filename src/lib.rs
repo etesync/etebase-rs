@@ -10,6 +10,8 @@ mod encrypted_models;
 pub mod error;
 pub mod fs_cache;
 mod http_client;
+#[cfg(test)]
+mod libsodium_compat_tests;
 mod online_managers;
 mod service;
 pub mod utils;

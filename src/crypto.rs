@@ -3,12 +3,30 @@
 
 use std::convert::TryInto;
 
-use sodiumoxide::crypto::{
-    aead::xchacha20poly1305_ietf as aead, box_, generichash, kdf, pwhash::argon2id13, scalarmult,
-    sign,
+use argon2::{Algorithm, Argon2, Params, Version};
+use blake2::{
+    digest::{consts::U32, typenum::Unsigned, Digest, KeyInit, Mac},
+    Blake2b, Blake2bMac,
 };
+use chacha20poly1305::{
+    aead::{Aead, AeadInOut, Payload},
+    XChaCha20Poly1305,
+};
+use ed25519_dalek::{Signer, SigningKey};
+use poly1305::Poly1305;
+use salsa20::{
+    cipher::{consts::U10, IvSizeUser, KeyIvInit, StreamCipher},
+    hsalsa, XSalsa20,
+};
+use sha2::Sha512;
+use subtle::ConstantTimeEq;
+use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::utils::{SALT_SIZE, SYMMETRIC_KEY_SIZE};
+use crate::utils::{
+    randombytes_array, PRIVATE_KEY_SIZE, SALT_SIZE, SYMMETRIC_KEY_SIZE, SYMMETRIC_NONCE_SIZE,
+    SYMMETRIC_TAG_SIZE,
+};
 
 use super::error::{Error, Result};
 
@@ -18,20 +36,185 @@ macro_rules! to_enc_error {
     };
 }
 
-fn generichash_quick(msg: &[u8], key: Option<&[u8]>) -> Result<[u8; 32]> {
-    let mut state = to_enc_error!(
-        generichash::State::new(Some(32), key),
-        "Failed to init hash"
-    )?;
-    to_enc_error!(state.update(msg), "Failed to update hash")?;
-    Ok(to_enc_error!(state.finalize(), "Failed to finalize hash")?
-        .as_ref()
-        .try_into()
-        .expect("generichash returned result of wrong size"))
+type HashSize = U32;
+/// crypto_generichash_BYTES
+pub(crate) const HASH_SIZE: usize = HashSize::USIZE;
+/// crypto_generichash_KEYBYTES_MIN
+const HASH_KEY_SIZE_MIN: usize = 16;
+/// crypto_generichash_KEYBYTES_MAX
+const HASH_KEY_SIZE_MAX: usize = 64;
+
+/// crypto_kdf_KEYBYTES
+pub(crate) const KDF_KEY_SIZE: usize = 32;
+/// crypto_kdf_CONTEXTBYTES
+pub(crate) const KDF_CONTEXT_SIZE: usize = 8;
+/// BLAKE2B_SALTBYTES and BLAKE2B_PERSONALBYTES, which blake2 doesn't export
+const BLAKE2B_SALT_AND_PERSONAL_SIZE: usize = 16;
+
+/// crypto_pwhash_argon2id_OPSLIMIT_SENSITIVE
+const ARGON2_OPSLIMIT: u32 = 4;
+/// crypto_pwhash_argon2id_MEMLIMIT_MODERATE (256 MiB), in KiB
+const ARGON2_MEMLIMIT_KIB: u32 = 256 * 1024;
+/// libsodium's argon2 always uses a single lane
+const ARGON2_PARALLELISM: u32 = 1;
+
+pub(crate) const SIGN_SEED_SIZE: usize = ed25519_dalek::SECRET_KEY_LENGTH;
+pub(crate) const SIGN_PUBLIC_KEY_SIZE: usize = ed25519_dalek::PUBLIC_KEY_LENGTH;
+
+/// crypto_box_SEEDBYTES
+pub(crate) const BOX_SEED_SIZE: usize = 32;
+pub(crate) const BOX_PUBLIC_KEY_SIZE: usize = X25519_BASEPOINT_BYTES.len();
+pub(crate) const BOX_NONCE_SIZE: usize = <XSalsa20 as IvSizeUser>::IvSize::USIZE;
+/// crypto_box_MACBYTES: a Poly1305 tag is one block
+const BOX_MAC_SIZE: usize = poly1305::BLOCK_SIZE;
+
+const _: () = assert!(SALT_SIZE >= argon2::MIN_SALT_LEN);
+
+/// BLAKE2b, like libsodium's crypto_generichash
+enum Blake2bState {
+    Keyed(Blake2bMac<HashSize>),
+    Unkeyed(Blake2b<HashSize>),
+}
+
+impl Blake2bState {
+    fn new(key: Option<&[u8]>) -> Result<Self> {
+        match key {
+            None => Ok(Self::Unkeyed(Blake2b::new())),
+            Some(key) => {
+                if !(HASH_KEY_SIZE_MIN..=HASH_KEY_SIZE_MAX).contains(&key.len()) {
+                    return Err(Error::Encryption("Failed to init hash"));
+                }
+                Ok(Self::Keyed(
+                    <Blake2bMac<HashSize> as KeyInit>::new_from_slice(key)
+                        .expect("key length was checked above"),
+                ))
+            }
+        }
+    }
+
+    fn update(&mut self, msg: &[u8]) {
+        match self {
+            Self::Keyed(state) => Mac::update(state, msg),
+            Self::Unkeyed(state) => Digest::update(state, msg),
+        }
+    }
+
+    fn finalize(self) -> [u8; HASH_SIZE] {
+        match self {
+            Self::Keyed(state) => state.finalize().into_bytes().into(),
+            Self::Unkeyed(state) => state.finalize().into(),
+        }
+    }
+}
+
+pub(crate) fn generichash_quick(msg: &[u8], key: Option<&[u8]>) -> Result<[u8; HASH_SIZE]> {
+    let mut state = Blake2bState::new(key)?;
+    state.update(msg);
+    Ok(state.finalize())
+}
+
+/// libsodium's crypto_kdf_derive_from_key (crypto_kdf_blake2b)
+pub(crate) fn kdf_derive_from_key(
+    subkey: &mut [u8; HASH_SIZE],
+    subkey_id: u64,
+    context: [u8; KDF_CONTEXT_SIZE],
+    key: &[u8; KDF_KEY_SIZE],
+) -> Result<()> {
+    let subkey_id = subkey_id.to_le_bytes();
+    let mut salt = [0; BLAKE2B_SALT_AND_PERSONAL_SIZE];
+    salt[..subkey_id.len()].copy_from_slice(&subkey_id);
+    let mut personal = [0; BLAKE2B_SALT_AND_PERSONAL_SIZE];
+    personal[..KDF_CONTEXT_SIZE].copy_from_slice(&context);
+
+    let state = Blake2bMac::<HashSize>::new_with_salt_and_personal(Some(key), &salt, &personal)
+        .expect("key, salt and personal are within BLAKE2b's limits");
+    *subkey = state.finalize().into_bytes().into();
+    Ok(())
+}
+
+fn split_nonce<const N: usize>(cipher: &[u8]) -> Result<(&[u8; N], &[u8])> {
+    if cipher.len() < N {
+        return Err(Error::Encryption("Got a nonce of a wrong size"));
+    }
+    let (nonce, cipher) = cipher.split_at(N);
+    Ok((nonce.try_into().unwrap(), cipher))
+}
+
+/// XChaCha20-Poly1305 IETF, returning the nonce followed by the ciphertext and tag
+pub(crate) fn aead_seal(
+    key: &[u8; SYMMETRIC_KEY_SIZE],
+    nonce: &[u8; SYMMETRIC_NONCE_SIZE],
+    msg: &[u8],
+    additional_data: Option<&[u8]>,
+) -> Vec<u8> {
+    let encrypted = XChaCha20Poly1305::new(key.into())
+        .encrypt(
+            nonce.into(),
+            Payload {
+                msg,
+                aad: additional_data.unwrap_or_default(),
+            },
+        )
+        .expect("message is within XChaCha20-Poly1305's size limit");
+    [&nonce[..], &encrypted].concat()
+}
+
+pub(crate) fn aead_open(
+    key: &[u8; SYMMETRIC_KEY_SIZE],
+    cipher: &[u8],
+    additional_data: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let (nonce, cipher) = split_nonce::<SYMMETRIC_NONCE_SIZE>(cipher)?;
+    XChaCha20Poly1305::new(key.into())
+        .decrypt(
+            nonce.into(),
+            Payload {
+                msg: cipher,
+                aad: additional_data.unwrap_or_default(),
+            },
+        )
+        .map_err(|_| Error::Encryption("decryption failed"))
+}
+
+/// Like [`aead_seal`], but returns the tag separately: (tag, nonce followed by the ciphertext)
+pub(crate) fn aead_seal_detached(
+    key: &[u8; SYMMETRIC_KEY_SIZE],
+    nonce: &[u8; SYMMETRIC_NONCE_SIZE],
+    msg: &[u8],
+    additional_data: Option<&[u8]>,
+) -> ([u8; SYMMETRIC_TAG_SIZE], Vec<u8>) {
+    let mut encrypted = msg.to_owned();
+    let tag = XChaCha20Poly1305::new(key.into())
+        .encrypt_inout_detached(
+            nonce.into(),
+            additional_data.unwrap_or_default(),
+            encrypted.as_mut_slice().into(),
+        )
+        .expect("message is within XChaCha20-Poly1305's size limit");
+    (tag.into(), [&nonce[..], &encrypted].concat())
+}
+
+pub(crate) fn aead_open_detached(
+    key: &[u8; SYMMETRIC_KEY_SIZE],
+    cipher: &[u8],
+    tag: &[u8; SYMMETRIC_TAG_SIZE],
+    additional_data: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let (nonce, cipher) = split_nonce::<SYMMETRIC_NONCE_SIZE>(cipher)?;
+    let mut decrypted = cipher.to_owned();
+    XChaCha20Poly1305::new(key.into())
+        .decrypt_inout_detached(
+            nonce.into(),
+            additional_data.unwrap_or_default(),
+            decrypted.as_mut_slice().into(),
+            tag.into(),
+        )
+        .map_err(|_| Error::Encryption("decryption failed"))?;
+    Ok(decrypted)
 }
 
 pub(crate) fn init() -> Result<()> {
-    to_enc_error!(sodiumoxide::init(), "Failed initialising libsodium")
+    Ok(())
 }
 
 pub(crate) fn derive_key(
@@ -40,55 +223,60 @@ pub(crate) fn derive_key(
 ) -> Result<[u8; SYMMETRIC_KEY_SIZE]> {
     let mut key = [0; SYMMETRIC_KEY_SIZE];
     let password = password.as_bytes();
-
-    argon2id13::derive_key(
-        &mut key,
-        password,
-        &argon2id13::Salt(*salt),
-        argon2id13::OPSLIMIT_SENSITIVE,
-        argon2id13::MEMLIMIT_MODERATE,
+    let params = Params::new(
+        ARGON2_MEMLIMIT_KIB,
+        ARGON2_OPSLIMIT,
+        ARGON2_PARALLELISM,
+        Some(SYMMETRIC_KEY_SIZE),
     )
-    .map_err(|_| Error::Encryption("pwhash failed"))?;
+    .expect("argon2 parameters are valid");
+
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(password, salt, &mut key)
+        .map_err(|_| Error::Encryption("pwhash failed"))?;
 
     Ok(key)
 }
 
 pub(crate) struct CryptoManager {
     pub version: u8,
-    cipher_key: [u8; 32],
-    mac_key: [u8; 32],
-    pub asym_key_seed: [u8; 32],
-    sub_derivation_key: [u8; 32],
-    deterministic_encryption_key: [u8; 32],
+    cipher_key: Zeroizing<[u8; SYMMETRIC_KEY_SIZE]>,
+    mac_key: Zeroizing<[u8; HASH_SIZE]>,
+    pub asym_key_seed: [u8; SIGN_SEED_SIZE],
+    sub_derivation_key: Zeroizing<[u8; HASH_SIZE]>,
+    deterministic_encryption_key: Zeroizing<[u8; SYMMETRIC_KEY_SIZE]>,
 }
 
 impl CryptoManager {
-    pub fn new(key: &[u8; 32], context: &[u8; 8], version: u8) -> Result<Self> {
-        let key = kdf::Key(*key);
-        let mut cipher_key = [0; 32];
-        let mut mac_key = [0; 32];
-        let mut asym_key_seed = [0; 32];
-        let mut sub_derivation_key = [0; 32];
-        let mut deterministic_encryption_key = [0; 32];
+    pub fn new(
+        key: &[u8; KDF_KEY_SIZE],
+        context: &[u8; KDF_CONTEXT_SIZE],
+        version: u8,
+    ) -> Result<Self> {
+        let mut cipher_key = Zeroizing::new([0; SYMMETRIC_KEY_SIZE]);
+        let mut mac_key = Zeroizing::new([0; HASH_SIZE]);
+        let mut asym_key_seed = [0; SIGN_SEED_SIZE];
+        let mut sub_derivation_key = Zeroizing::new([0; HASH_SIZE]);
+        let mut deterministic_encryption_key = Zeroizing::new([0; SYMMETRIC_KEY_SIZE]);
 
         to_enc_error!(
-            kdf::derive_from_key(&mut cipher_key, 1, *context, &key),
+            kdf_derive_from_key(&mut cipher_key, 1, *context, key),
             "Failed deriving key"
         )?;
         to_enc_error!(
-            kdf::derive_from_key(&mut mac_key, 2, *context, &key),
+            kdf_derive_from_key(&mut mac_key, 2, *context, key),
             "Failed deriving key"
         )?;
         to_enc_error!(
-            kdf::derive_from_key(&mut asym_key_seed, 3, *context, &key),
+            kdf_derive_from_key(&mut asym_key_seed, 3, *context, key),
             "Failed deriving key"
         )?;
         to_enc_error!(
-            kdf::derive_from_key(&mut sub_derivation_key, 4, *context, &key),
+            kdf_derive_from_key(&mut sub_derivation_key, 4, *context, key),
             "Failed deriving key"
         )?;
         to_enc_error!(
-            kdf::derive_from_key(&mut deterministic_encryption_key, 5, *context, &key),
+            kdf_derive_from_key(&mut deterministic_encryption_key, 5, *context, key),
             "Failed deriving key"
         )?;
 
@@ -103,24 +291,14 @@ impl CryptoManager {
     }
 
     pub fn encrypt(&self, msg: &[u8], additional_data: Option<&[u8]>) -> Result<Vec<u8>> {
-        let key = aead::Key(self.cipher_key);
-        let nonce = aead::gen_nonce();
-        let encrypted = aead::seal(msg, additional_data, &nonce, &key);
-        let ret = [nonce.as_ref(), &encrypted].concat();
+        let nonce = randombytes_array();
+        let ret = aead_seal(&self.cipher_key, &nonce, msg, additional_data);
 
         Ok(ret)
     }
 
     pub fn decrypt(&self, cipher: &[u8], additional_data: Option<&[u8]>) -> Result<Vec<u8>> {
-        let key = aead::Key(self.cipher_key);
-        let nonce = &cipher[..aead::NONCEBYTES];
-        let nonce: &[u8; aead::NONCEBYTES] =
-            to_enc_error!(nonce.try_into(), "Got a nonce of a wrong size")?;
-        let cipher = &cipher[aead::NONCEBYTES..];
-        Ok(to_enc_error!(
-            aead::open(cipher, additional_data, &aead::Nonce(*nonce), &key),
-            "decryption failed"
-        )?)
+        aead_open(&self.cipher_key, cipher, additional_data)
     }
 
     pub fn encrypt_detached(
@@ -128,11 +306,8 @@ impl CryptoManager {
         msg: &[u8],
         additional_data: Option<&[u8]>,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
-        let key = aead::Key(self.cipher_key);
-        let nonce = aead::gen_nonce();
-        let mut encrypted = msg.to_owned();
-        let tag = aead::seal_detached(&mut encrypted[..], additional_data, &nonce, &key);
-        let ret = [nonce.as_ref(), &encrypted].concat();
+        let nonce = randombytes_array();
+        let (tag, ret) = aead_seal_detached(&self.cipher_key, &nonce, msg, additional_data);
 
         Ok((tag[..].to_owned(), ret))
     }
@@ -140,53 +315,19 @@ impl CryptoManager {
     pub fn decrypt_detached(
         &self,
         cipher: &[u8],
-        tag: &[u8; aead::TAGBYTES],
+        tag: &[u8; SYMMETRIC_TAG_SIZE],
         additional_data: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        let key = aead::Key(self.cipher_key);
-        let tag = aead::Tag(*tag);
-        let nonce = &cipher[..aead::NONCEBYTES];
-        let nonce: &[u8; aead::NONCEBYTES] =
-            to_enc_error!(nonce.try_into(), "Got a nonce of a wrong size")?;
-        let cipher = &cipher[aead::NONCEBYTES..];
-        let mut decrypted = cipher.to_owned();
-        to_enc_error!(
-            aead::open_detached(
-                &mut decrypted[..],
-                additional_data,
-                &tag,
-                &aead::Nonce(*nonce),
-                &key
-            ),
-            "decryption failed"
-        )?;
-
-        Ok(decrypted)
+        aead_open_detached(&self.cipher_key, cipher, tag, additional_data)
     }
 
     pub fn verify(
         &self,
         cipher: &[u8],
-        tag: &[u8; aead::TAGBYTES],
+        tag: &[u8; SYMMETRIC_TAG_SIZE],
         additional_data: Option<&[u8]>,
     ) -> Result<bool> {
-        let key = aead::Key(self.cipher_key);
-        let tag = aead::Tag(*tag);
-        let nonce = &cipher[..aead::NONCEBYTES];
-        let nonce: &[u8; aead::NONCEBYTES] =
-            to_enc_error!(nonce.try_into(), "Got a nonce of a wrong size")?;
-        let cipher = &cipher[aead::NONCEBYTES..];
-        let mut decrypted = cipher.to_owned();
-        to_enc_error!(
-            aead::open_detached(
-                &mut decrypted[..],
-                additional_data,
-                &tag,
-                &aead::Nonce(*nonce),
-                &key
-            ),
-            "decryption failed"
-        )?;
+        aead_open_detached(&self.cipher_key, cipher, tag, additional_data)?;
 
         Ok(true)
     }
@@ -196,13 +337,16 @@ impl CryptoManager {
         msg: &[u8],
         additional_data: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        let key = aead::Key(self.deterministic_encryption_key);
         let mac = self.calculate_mac(msg)?;
-        let nonce = &mac[..aead::NONCEBYTES];
-        let nonce: &[u8; aead::NONCEBYTES] =
+        let nonce = &mac[..SYMMETRIC_NONCE_SIZE];
+        let nonce: &[u8; SYMMETRIC_NONCE_SIZE] =
             to_enc_error!(nonce.try_into(), "Got a nonce of a wrong size")?;
-        let encrypted = aead::seal(msg, additional_data, &aead::Nonce(*nonce), &key);
-        let ret = [nonce.as_ref(), &encrypted].concat();
+        let ret = aead_seal(
+            &self.deterministic_encryption_key,
+            nonce,
+            msg,
+            additional_data,
+        );
 
         Ok(ret)
     }
@@ -212,45 +356,40 @@ impl CryptoManager {
         cipher: &[u8],
         additional_data: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        let key = aead::Key(self.deterministic_encryption_key);
-        let nonce = &cipher[..aead::NONCEBYTES];
-        let nonce: &[u8; aead::NONCEBYTES] =
-            to_enc_error!(nonce.try_into(), "Got a nonce of a wrong size")?;
-        let cipher = &cipher[aead::NONCEBYTES..];
-        Ok(to_enc_error!(
-            aead::open(cipher, additional_data, &aead::Nonce(*nonce), &key),
-            "decryption failed"
-        )?)
+        aead_open(&self.deterministic_encryption_key, cipher, additional_data)
     }
 
-    pub fn derive_subkey(&self, salt: &[u8]) -> Result<[u8; 32]> {
-        generichash_quick(&self.sub_derivation_key, Some(salt))
+    pub fn derive_subkey(&self, salt: &[u8]) -> Result<[u8; HASH_SIZE]> {
+        generichash_quick(self.sub_derivation_key.as_ref(), Some(salt))
     }
 
     pub fn crypto_mac(&self) -> Result<CryptoMac> {
-        CryptoMac::new(Some(&self.mac_key))
+        CryptoMac::new(Some(self.mac_key.as_ref()))
     }
 
-    pub fn calculate_mac(&self, msg: &[u8]) -> Result<[u8; 32]> {
-        generichash_quick(msg, Some(&self.mac_key))
+    pub fn calculate_mac(&self, msg: &[u8]) -> Result<[u8; HASH_SIZE]> {
+        generichash_quick(msg, Some(self.mac_key.as_ref()))
     }
 }
 
 pub(crate) struct LoginCryptoManager {
-    pubkey: sign::PublicKey,
-    privkey: sign::SecretKey,
+    signing_key: SigningKey,
+    pubkey: [u8; SIGN_PUBLIC_KEY_SIZE],
 }
 
 impl LoginCryptoManager {
-    pub fn keygen(seed: &[u8; 32]) -> Result<Self> {
-        let seed = sign::Seed(*seed);
-        let (pubkey, privkey) = sign::keypair_from_seed(&seed);
+    pub fn keygen(seed: &[u8; SIGN_SEED_SIZE]) -> Result<Self> {
+        let signing_key = SigningKey::from_bytes(seed);
+        let pubkey = signing_key.verifying_key().to_bytes();
 
-        Ok(Self { privkey, pubkey })
+        Ok(Self {
+            signing_key,
+            pubkey,
+        })
     }
 
     pub fn sign_detached(&self, msg: &[u8]) -> Result<Vec<u8>> {
-        let ret = sign::sign_detached(msg, &self.privkey);
+        let ret = self.signing_key.sign(msg);
 
         Ok(ret.to_bytes().to_vec())
     }
@@ -260,54 +399,104 @@ impl LoginCryptoManager {
     }
 }
 
+/// libsodium's crypto_box_beforenm
+pub(crate) fn box_beforenm(
+    pubkey: &[u8; BOX_PUBLIC_KEY_SIZE],
+    privkey: &[u8; PRIVATE_KEY_SIZE],
+) -> Result<Zeroizing<[u8; SYMMETRIC_KEY_SIZE]>> {
+    let shared = Zeroizing::new(x25519(*privkey, *pubkey));
+    // libsodium rejects public keys of small order, which give an all-zero shared secret
+    if bool::from(shared.ct_eq(&[0; BOX_PUBLIC_KEY_SIZE])) {
+        return Err(Error::Encryption("Invalid public key"));
+    }
+    Ok(Zeroizing::new(
+        hsalsa::<U10>((&*shared).into(), &Default::default()).into(),
+    ))
+}
+
+/// libsodium's crypto_secretbox_xsalsa20poly1305 (the NaCl secretbox): the first 32 bytes of the
+/// XSalsa20 keystream are the Poly1305 key, and the message is encrypted with the rest.
+fn secretbox_init(
+    key: &[u8; SYMMETRIC_KEY_SIZE],
+    nonce: &[u8; BOX_NONCE_SIZE],
+) -> (XSalsa20, Poly1305) {
+    let mut stream = XSalsa20::new(key.into(), nonce.into());
+    let mut mac_key = Zeroizing::new([0; poly1305::KEY_SIZE]);
+    stream.apply_keystream(mac_key.as_mut());
+    (stream, Poly1305::new((&*mac_key).into()))
+}
+
+/// crypto_box_easy_afternm, returning the nonce followed by the tag and the ciphertext
+pub(crate) fn secretbox_seal(
+    key: &[u8; SYMMETRIC_KEY_SIZE],
+    nonce: &[u8; BOX_NONCE_SIZE],
+    msg: &[u8],
+) -> Vec<u8> {
+    let (mut stream, mac) = secretbox_init(key, nonce);
+    let mut ret = vec![0; BOX_NONCE_SIZE + BOX_MAC_SIZE + msg.len()];
+    let (ret_nonce, rest) = ret.split_at_mut(BOX_NONCE_SIZE);
+    let (ret_tag, ret_cipher) = rest.split_at_mut(BOX_MAC_SIZE);
+    ret_nonce.copy_from_slice(nonce);
+    ret_cipher.copy_from_slice(msg);
+    stream.apply_keystream(ret_cipher);
+    ret_tag.copy_from_slice(&mac.compute_unpadded(ret_cipher));
+    ret
+}
+
+pub(crate) fn secretbox_open(key: &[u8; SYMMETRIC_KEY_SIZE], cipher: &[u8]) -> Result<Vec<u8>> {
+    let (nonce, cipher) = split_nonce::<BOX_NONCE_SIZE>(cipher)?;
+    if cipher.len() < BOX_MAC_SIZE {
+        return Err(Error::Encryption("decryption failed"));
+    }
+    let (tag, cipher) = cipher.split_at(BOX_MAC_SIZE);
+    let (mut stream, mac) = secretbox_init(key, nonce);
+    if !bool::from(mac.compute_unpadded(cipher).as_slice().ct_eq(tag)) {
+        return Err(Error::Encryption("decryption failed"));
+    }
+    let mut ret = cipher.to_vec();
+    stream.apply_keystream(&mut ret);
+    Ok(ret)
+}
+
 pub(crate) struct BoxCryptoManager {
-    pubkey: box_::PublicKey,
-    privkey: box_::SecretKey,
+    pubkey: [u8; BOX_PUBLIC_KEY_SIZE],
+    privkey: Zeroizing<[u8; PRIVATE_KEY_SIZE]>,
 }
 
 impl BoxCryptoManager {
-    pub fn keygen(seed: Option<&[u8; 32]>) -> Result<Self> {
-        let (pubkey, privkey) = match seed {
+    pub fn keygen(seed: Option<&[u8; BOX_SEED_SIZE]>) -> Result<Self> {
+        let privkey = match seed {
+            // libsodium's crypto_box_seed_keypair
             Some(seed) => {
-                let seed = box_::Seed(*seed);
-                box_::keypair_from_seed(&seed)
+                let mut hash = <Sha512 as sha2::Digest>::digest(seed);
+                let privkey = Zeroizing::new(hash[..PRIVATE_KEY_SIZE].try_into().unwrap());
+                hash.as_mut_slice().zeroize();
+                privkey
             }
-            None => box_::gen_keypair(),
+            None => Zeroizing::new(randombytes_array()),
         };
 
-        Ok(Self { privkey, pubkey })
+        Self::from_privkey(&privkey)
     }
 
-    pub fn from_privkey(privkey: &[u8; box_::SECRETKEYBYTES]) -> Result<BoxCryptoManager> {
-        let privkey_scalar = scalarmult::Scalar(*privkey);
-        let privkey = box_::SecretKey(*privkey);
-        let pubkey_scalar = scalarmult::scalarmult_base(&privkey_scalar);
-        let pubkey = box_::PublicKey(pubkey_scalar.0);
+    pub fn from_privkey(privkey: &[u8; PRIVATE_KEY_SIZE]) -> Result<BoxCryptoManager> {
+        let pubkey = x25519(*privkey, X25519_BASEPOINT_BYTES);
+        let privkey = Zeroizing::new(*privkey);
 
         Ok(BoxCryptoManager { privkey, pubkey })
     }
 
-    pub fn encrypt(&self, msg: &[u8], pubkey: &[u8; box_::PUBLICKEYBYTES]) -> Result<Vec<u8>> {
-        let pubkey = box_::PublicKey(*pubkey);
-        let privkey = box_::SecretKey(self.privkey.0);
-        let nonce = box_::gen_nonce();
-        let encrypted = box_::seal(msg, &nonce, &pubkey, &privkey);
-        let ret = [nonce.as_ref(), &encrypted].concat();
+    pub fn encrypt(&self, msg: &[u8], pubkey: &[u8; BOX_PUBLIC_KEY_SIZE]) -> Result<Vec<u8>> {
+        let key = box_beforenm(pubkey, &self.privkey)?;
+        let nonce = randombytes_array();
+        let ret = secretbox_seal(&key, &nonce, msg);
 
         Ok(ret)
     }
 
-    pub fn decrypt(&self, cipher: &[u8], pubkey: &[u8; sign::PUBLICKEYBYTES]) -> Result<Vec<u8>> {
-        let pubkey = box_::PublicKey(*pubkey);
-        let privkey = box_::SecretKey(self.privkey.0);
-        let nonce = &cipher[..box_::NONCEBYTES];
-        let nonce: &[u8; box_::NONCEBYTES] =
-            to_enc_error!(nonce.try_into(), "Got a nonce of a wrong size")?;
-        let cipher = &cipher[box_::NONCEBYTES..];
-        Ok(to_enc_error!(
-            box_::open(cipher, &box_::Nonce(*nonce), &pubkey, &privkey),
-            "decryption failed"
-        )?)
+    pub fn decrypt(&self, cipher: &[u8], pubkey: &[u8; BOX_PUBLIC_KEY_SIZE]) -> Result<Vec<u8>> {
+        let key = box_beforenm(pubkey, &self.privkey)?;
+        secretbox_open(&key, cipher)
     }
 
     pub fn pubkey(&self) -> &[u8] {
@@ -320,43 +509,31 @@ impl BoxCryptoManager {
 }
 
 pub(crate) struct CryptoMac {
-    state: generichash::State,
+    state: Blake2bState,
 }
 
 impl CryptoMac {
     pub fn new(key: Option<&[u8]>) -> Result<Self> {
-        let state = to_enc_error!(
-            generichash::State::new(Some(32), key),
-            "Failed to init hash"
-        )?;
+        let state = Blake2bState::new(key)?;
 
         Ok(Self { state })
     }
 
     pub fn update(&mut self, msg: &[u8]) -> Result<()> {
-        Ok(to_enc_error!(
-            self.state.update(msg),
-            "Failed to update hash"
-        )?)
+        self.state.update(msg);
+        Ok(())
     }
 
     pub fn update_with_len_prefix(&mut self, msg: &[u8]) -> Result<()> {
         let len = msg.len() as u32;
-        to_enc_error!(
-            self.state.update(&len.to_le_bytes()),
-            "Failed to update hash"
-        )?;
-        to_enc_error!(self.state.update(msg), "Failed to update hash")?;
+        self.state.update(&len.to_le_bytes());
+        self.state.update(msg);
 
         Ok(())
     }
 
     pub fn finalize(self) -> Result<Vec<u8>> {
-        Ok(
-            to_enc_error!(self.state.finalize(), "Failed to finalize hash")?
-                .as_ref()
-                .to_vec(),
-        )
+        Ok(self.state.finalize().to_vec())
     }
 }
 
@@ -409,7 +586,7 @@ pub fn pretty_fingerprint(content: &[u8]) -> String {
 mod tests {
     use std::convert::TryInto;
 
-    use sodiumoxide::crypto::sign;
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
     use crate::error::Result;
     use crate::utils::from_base64;
@@ -489,9 +666,9 @@ mod tests {
         let signature = login_crypto_manager.sign_detached(msg).unwrap();
         let pubkey = login_crypto_manager.pubkey();
 
-        let signature = sign::Signature::from_bytes(&signature).unwrap();
-        let pubkey = sign::PublicKey::from_slice(pubkey).unwrap();
-        assert!(sign::verify_detached(&signature, msg, &pubkey));
+        let signature = Signature::from_slice(&signature).unwrap();
+        let pubkey = VerifyingKey::from_bytes(pubkey.try_into().unwrap()).unwrap();
+        assert!(pubkey.verify(msg, &signature).is_ok());
     }
 
     #[test]
@@ -509,6 +686,73 @@ mod tests {
             .decrypt(&cipher[..], box_crypto_manager.pubkey().try_into().unwrap())
             .unwrap();
         assert_eq!(decrypted, msg);
+    }
+
+    #[test]
+    fn short_ciphertexts() {
+        use super::{BOX_MAC_SIZE, BOX_NONCE_SIZE, KDF_KEY_SIZE};
+        use crate::utils::{SYMMETRIC_NONCE_SIZE, SYMMETRIC_TAG_SIZE};
+
+        let crypto_manager =
+            super::CryptoManager::new(&[0; KDF_KEY_SIZE], b"Col     ", crate::CURRENT_VERSION)
+                .unwrap();
+        let tag = [0; SYMMETRIC_TAG_SIZE];
+        for len in [
+            0,
+            SYMMETRIC_NONCE_SIZE - 1,
+            SYMMETRIC_NONCE_SIZE,
+            SYMMETRIC_NONCE_SIZE + SYMMETRIC_TAG_SIZE - 1,
+        ] {
+            let cipher = vec![0; len];
+            assert!(crypto_manager.decrypt(&cipher, None).is_err());
+            assert!(crypto_manager.deterministic_decrypt(&cipher, None).is_err());
+            assert!(crypto_manager
+                .decrypt_detached(&cipher, &tag, None)
+                .is_err());
+            assert!(crypto_manager.verify(&cipher, &tag, None).is_err());
+        }
+
+        let box_crypto_manager = super::BoxCryptoManager::keygen(None).unwrap();
+        let pubkey = box_crypto_manager.pubkey().try_into().unwrap();
+        for len in [
+            0,
+            BOX_NONCE_SIZE - 1,
+            BOX_NONCE_SIZE,
+            BOX_NONCE_SIZE + BOX_MAC_SIZE - 1,
+        ] {
+            assert!(box_crypto_manager.decrypt(&vec![0; len], pubkey).is_err());
+        }
+    }
+
+    #[test]
+    fn box_rejects_small_order_pubkeys() {
+        use super::BOX_PUBLIC_KEY_SIZE;
+
+        /// libsodium's curve25519 small-order blocklist
+        const SMALL_ORDER: [&str; 7] = [
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "4Ot6fDtBuK4WVuP68Z_EatoJjeucMrH9hmIFFl9JuAA",
+            "X5yVvKNQjCSx0LFVnIPvWwREXMRYHI6G2CJO3dCfEVc",
+            "7P_______________________________________38",
+            "7f_______________________________________38",
+            "7v_______________________________________38",
+        ];
+
+        let box_crypto_manager = super::BoxCryptoManager::keygen(None).unwrap();
+        let cipher = box_crypto_manager
+            .encrypt(b"msg", box_crypto_manager.pubkey().try_into().unwrap())
+            .unwrap();
+        for pubkey in SMALL_ORDER {
+            let mut pubkey: [u8; BOX_PUBLIC_KEY_SIZE] =
+                from_base64(pubkey).unwrap().try_into().unwrap();
+            for _ in 0..2 {
+                assert!(box_crypto_manager.encrypt(b"msg", &pubkey).is_err());
+                assert!(box_crypto_manager.decrypt(&cipher, &pubkey).is_err());
+                // The top bit is ignored
+                pubkey[BOX_PUBLIC_KEY_SIZE - 1] ^= 0x80;
+            }
+        }
     }
 
     #[test]

@@ -10,11 +10,10 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
-use sodiumoxide::crypto::sign;
 
 use super::{
     chunker::Rollsum,
-    crypto::{BoxCryptoManager, CryptoMac, CryptoManager},
+    crypto::{BoxCryptoManager, CryptoMac, CryptoManager, BOX_PUBLIC_KEY_SIZE},
     error::{Error, Result},
     utils::{
         buffer_pad, buffer_pad_fixed, buffer_pad_small, buffer_unpad, buffer_unpad_fixed,
@@ -477,7 +476,7 @@ impl EncryptedCollection {
         account_crypto_manager: &AccountCryptoManager,
         identity_crypto_manager: &BoxCryptoManager,
         username: &str,
-        pubkey: &[u8; sign::PUBLICKEYBYTES],
+        pubkey: &[u8; BOX_PUBLIC_KEY_SIZE],
         access_level: CollectionAccessLevel,
     ) -> Result<SignedInvitation> {
         let uid = to_base64(&randombytes(32))?;

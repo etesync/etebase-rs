@@ -11,7 +11,9 @@ use crate::utils::{PRIVATE_KEY_SIZE, SALT_SIZE};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    crypto::{derive_key, BoxCryptoManager, CryptoManager, LoginCryptoManager},
+    crypto::{
+        derive_key, BoxCryptoManager, CryptoManager, LoginCryptoManager, BOX_PUBLIC_KEY_SIZE,
+    },
     encrypted_models::{
         AccountCryptoManager, CollectionAccessLevel, CollectionCryptoManager, EncryptedCollection,
         EncryptedItem, ItemCryptoManager, ItemMetadata, SignedInvitation, SignedInvitationContent,
@@ -1179,7 +1181,7 @@ impl CollectionInvitationManager {
         pubkey: &[u8],
         access_level: CollectionAccessLevel,
     ) -> Result<()> {
-        let pubkey: &[u8; 32] = pubkey
+        let pubkey: &[u8; BOX_PUBLIC_KEY_SIZE] = pubkey
             .try_into()
             .map_err(|_| Error::ProgrammingError("Public key should be exactly 32 bytes long"))?;
         let invitation = collection.col.create_invitation(
