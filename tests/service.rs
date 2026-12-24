@@ -815,25 +815,47 @@ fn item_deps_never_uploaded() -> Result<()> {
 
     let it_mgr = col_mgr.item_manager(&col)?;
     let meta = ItemMetadata::new().set_name(Some("Item")).clone();
-    let item = it_mgr.create(&meta, b"")?;
     // Never uploaded, so it has no etag, and the dep is sent without one.
     let dep = it_mgr.create(&meta, b"")?;
+    let stale_dep = dep.clone();
 
     // Servers that require an etag on deps reject the request with a 422 validation error,
-    // which should be reported clearly. Fixed servers should report a conflict instead.
-    let check = |res: Result<()>| match res {
+    // which should be reported clearly. Fixed servers take a missing etag to mean the dep was
+    // never saved: that holds until the dep is uploaded, and is a conflict after.
+    let check = |res: Result<()>, dep_saved: bool| match res {
         Err(Error::Http(msg)) => {
             assert!(msg.contains("HTTP error 422!"), "{}", msg);
             assert!(msg.contains("etag"), "{}", msg);
             assert!(!msg.contains("null"), "{}", msg);
         }
-        Err(Error::Conflict(_)) => (),
-        Err(err) => panic!("Unexpected error: {:?}", err),
-        Ok(()) => panic!("Got OK when expected failure"),
+        Err(Error::Conflict(_)) if dep_saved => (),
+        Ok(()) if !dep_saved => (),
+        res => panic!("Unexpected result: {:?}", res),
     };
 
-    check(it_mgr.transaction_deps(iter::once(&item), iter::once(&dep), None));
-    check(it_mgr.batch_deps(iter::once(&item), iter::once(&dep), None));
+    let item = it_mgr.create(&meta, b"")?;
+    check(
+        it_mgr.transaction_deps(iter::once(&item), iter::once(&dep), None),
+        false,
+    );
+    let item = it_mgr.create(&meta, b"")?;
+    check(
+        it_mgr.batch_deps(iter::once(&item), iter::once(&dep), None),
+        false,
+    );
+
+    it_mgr.batch(iter::once(&dep), None)?;
+
+    let item = it_mgr.create(&meta, b"")?;
+    check(
+        it_mgr.transaction_deps(iter::once(&item), iter::once(&stale_dep), None),
+        true,
+    );
+    let item = it_mgr.create(&meta, b"")?;
+    check(
+        it_mgr.batch_deps(iter::once(&item), iter::once(&stale_dep), None),
+        true,
+    );
 
     etebase.logout()
 }
