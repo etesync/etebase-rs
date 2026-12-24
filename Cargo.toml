@@ -26,6 +26,7 @@ crate-type = ["lib"]
 [features]
 default = ["networking"]
 networking = ["reqwest", "dep:openssl", "dep:openssl-sys"]
+vendored-openssl = ["networking", "openssl?/vendored"]
 
 [dependencies]
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }

@@ -23,6 +23,11 @@ The current MSRV is 1.85.0. Changes to the MSRV are not considered breaking and 
 at least the previous Rust version will always be supported. This results in a three-month grace period from when a new Rust version is released
 until it may become required.
 
+# Crate features
+
+- `networking` (default): a built-in HTTP client based on `reqwest`, using the platform's TLS library (OpenSSL on Linux). Without it, you supply your own client implementing `ClientImplementation`.
+- `vendored-openssl`: like `networking`, but builds and statically links OpenSSL instead of using the system one, which makes cross-compiling easier. Has no effect on Windows, macOS or iOS, which don't use OpenSSL.
+
 # Build
 
 To build:
