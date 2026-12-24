@@ -11,7 +11,13 @@ license = "BSD-3-Clause"
 readme = "README.md"
 keywords = ["encryption", "sync", "etesync", "cryptography", "firebase"]
 categories = ["cryptography", "api-bindings", "database", "development-tools"]
-include = ["**/*.rs", "Cargo.toml", "LICENSE", "README.md"]
+include = [
+    "**/*.rs",
+    "Cargo.toml",
+    "LICENSE",
+    "README.md",
+    "!src/libsodium_compat_tests/**",
+]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [lib]
@@ -41,3 +47,6 @@ openssl-sys = { version = "0.9.80", optional = true }
 [build-dependencies]
 # transitive build dependency of libsodium-sys, waiting for https://github.com/sodiumoxide/sodiumoxide/pull/478
 cc = "1.0.79"
+
+[dev-dependencies]
+libsodium-sys = "0.2.7"

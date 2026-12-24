@@ -48,3 +48,6 @@ jobs:
         env:
           ETEBASE_TEST_HOST: localhost:3735
         run: cargo test --no-fail-fast -- --test-threads=1
+
+      - name: Run libsodium compatibility tests
+        run: cargo test --lib -- --ignored
