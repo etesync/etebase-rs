@@ -58,8 +58,11 @@ const ARGON2_MEMLIMIT_KIB: u32 = 256 * 1024;
 /// libsodium's argon2 always uses a single lane
 const ARGON2_PARALLELISM: u32 = 1;
 
-const SIGN_PUBLIC_KEY_SIZE: usize = ed25519_dalek::PUBLIC_KEY_LENGTH;
+pub(crate) const SIGN_SEED_SIZE: usize = ed25519_dalek::SECRET_KEY_LENGTH;
+pub(crate) const SIGN_PUBLIC_KEY_SIZE: usize = ed25519_dalek::PUBLIC_KEY_LENGTH;
 
+/// crypto_box_SEEDBYTES
+pub(crate) const BOX_SEED_SIZE: usize = 32;
 pub(crate) const BOX_PUBLIC_KEY_SIZE: usize = X25519_BASEPOINT_BYTES.len();
 pub(crate) const BOX_NONCE_SIZE: usize = <XSalsa20 as IvSizeUser>::IvSize::USIZE;
 /// crypto_box_MACBYTES: a Poly1305 tag is one block
@@ -104,7 +107,7 @@ impl Blake2bState {
     }
 }
 
-pub(crate) fn generichash_quick(msg: &[u8], key: Option<&[u8]>) -> Result<[u8; 32]> {
+pub(crate) fn generichash_quick(msg: &[u8], key: Option<&[u8]>) -> Result<[u8; HASH_SIZE]> {
     let mut state = Blake2bState::new(key)?;
     state.update(msg);
     Ok(state.finalize())
@@ -237,20 +240,24 @@ pub(crate) fn derive_key(
 
 pub(crate) struct CryptoManager {
     pub version: u8,
-    cipher_key: [u8; 32],
-    mac_key: [u8; 32],
-    pub asym_key_seed: [u8; 32],
-    sub_derivation_key: [u8; 32],
-    deterministic_encryption_key: [u8; 32],
+    cipher_key: [u8; SYMMETRIC_KEY_SIZE],
+    mac_key: [u8; HASH_SIZE],
+    pub asym_key_seed: [u8; SIGN_SEED_SIZE],
+    sub_derivation_key: [u8; HASH_SIZE],
+    deterministic_encryption_key: [u8; SYMMETRIC_KEY_SIZE],
 }
 
 impl CryptoManager {
-    pub fn new(key: &[u8; 32], context: &[u8; 8], version: u8) -> Result<Self> {
-        let mut cipher_key = [0; 32];
-        let mut mac_key = [0; 32];
-        let mut asym_key_seed = [0; 32];
-        let mut sub_derivation_key = [0; 32];
-        let mut deterministic_encryption_key = [0; 32];
+    pub fn new(
+        key: &[u8; KDF_KEY_SIZE],
+        context: &[u8; KDF_CONTEXT_SIZE],
+        version: u8,
+    ) -> Result<Self> {
+        let mut cipher_key = [0; SYMMETRIC_KEY_SIZE];
+        let mut mac_key = [0; HASH_SIZE];
+        let mut asym_key_seed = [0; SIGN_SEED_SIZE];
+        let mut sub_derivation_key = [0; HASH_SIZE];
+        let mut deterministic_encryption_key = [0; SYMMETRIC_KEY_SIZE];
 
         to_enc_error!(
             kdf_derive_from_key(&mut cipher_key, 1, *context, key),
@@ -352,7 +359,7 @@ impl CryptoManager {
         aead_open(&self.deterministic_encryption_key, cipher, additional_data)
     }
 
-    pub fn derive_subkey(&self, salt: &[u8]) -> Result<[u8; 32]> {
+    pub fn derive_subkey(&self, salt: &[u8]) -> Result<[u8; HASH_SIZE]> {
         generichash_quick(&self.sub_derivation_key, Some(salt))
     }
 
@@ -360,7 +367,7 @@ impl CryptoManager {
         CryptoMac::new(Some(&self.mac_key))
     }
 
-    pub fn calculate_mac(&self, msg: &[u8]) -> Result<[u8; 32]> {
+    pub fn calculate_mac(&self, msg: &[u8]) -> Result<[u8; HASH_SIZE]> {
         generichash_quick(msg, Some(&self.mac_key))
     }
 }
@@ -371,7 +378,7 @@ pub(crate) struct LoginCryptoManager {
 }
 
 impl LoginCryptoManager {
-    pub fn keygen(seed: &[u8; 32]) -> Result<Self> {
+    pub fn keygen(seed: &[u8; SIGN_SEED_SIZE]) -> Result<Self> {
         let signing_key = SigningKey::from_bytes(seed);
         let pubkey = signing_key.verifying_key().to_bytes();
 
@@ -457,7 +464,7 @@ pub(crate) struct BoxCryptoManager {
 }
 
 impl BoxCryptoManager {
-    pub fn keygen(seed: Option<&[u8; 32]>) -> Result<Self> {
+    pub fn keygen(seed: Option<&[u8; BOX_SEED_SIZE]>) -> Result<Self> {
         let privkey = match seed {
             // libsodium's crypto_box_seed_keypair
             Some(seed) => {

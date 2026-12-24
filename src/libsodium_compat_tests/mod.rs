@@ -12,10 +12,12 @@ use std::convert::TryInto;
 
 use crate::crypto::{
     derive_key, pretty_fingerprint, BoxCryptoManager, CryptoMac, CryptoManager, LoginCryptoManager,
+    BOX_PUBLIC_KEY_SIZE,
 };
 use crate::utils::{
     buffer_pad, buffer_pad_fixed, buffer_pad_small, buffer_unpad, buffer_unpad_fixed, from_base64,
-    randombytes_deterministic, randombytes_uniform_with, to_base64,
+    randombytes_deterministic, randombytes_uniform_with, to_base64, SALT_SIZE,
+    SYMMETRIC_NONCE_SIZE, SYMMETRIC_TAG_SIZE,
 };
 
 mod primitives;
@@ -113,7 +115,7 @@ fn b64(s: &str) -> Vec<u8> {
     from_base64(s).unwrap()
 }
 
-fn b64_32(s: &str) -> [u8; 32] {
+fn b64_array<const N: usize>(s: &str) -> [u8; N] {
     b64(s).try_into().unwrap()
 }
 
@@ -122,7 +124,7 @@ fn ad(len: Option<usize>) -> Option<Vec<u8>> {
 }
 
 fn crypto_manager(v: &CryptoManagerVector) -> CryptoManager {
-    CryptoManager::new(&b64_32(v.key), v.context, v.version).unwrap()
+    CryptoManager::new(&b64_array(v.key), v.context, v.version).unwrap()
 }
 
 #[test]
@@ -131,7 +133,7 @@ fn argon2_derive_key() {
     crate::init().unwrap();
 
     for (salt, password, expected) in ARGON2 {
-        let salt: [u8; 16] = b64(salt).try_into().unwrap();
+        let salt: [u8; SALT_SIZE] = b64_array(salt);
         let derived = derive_key(&salt, password).unwrap();
         assert_eq!(
             to_base64(&derived).unwrap(),
@@ -232,7 +234,7 @@ fn crypto_manager_decrypt_detached() {
         for (msg_len, ad_len, tag, cipher) in v.detached {
             let msg = pattern(*msg_len, MSG_TAG);
             let ad = ad(*ad_len);
-            let mut tag: [u8; 16] = b64(tag).try_into().unwrap();
+            let mut tag: [u8; SYMMETRIC_TAG_SIZE] = b64_array(tag);
             let cipher = b64(cipher);
             assert_eq!(
                 cm.decrypt_detached(&cipher, &tag, ad.as_deref()).unwrap(),
@@ -262,12 +264,15 @@ fn crypto_manager_round_trip() {
         let ad = pattern(7, AD_TAG);
 
         let cipher = cm.encrypt(&msg, Some(&ad)).unwrap();
-        assert_eq!(cipher.len(), 24 + msg_len + 16);
+        assert_eq!(
+            cipher.len(),
+            SYMMETRIC_NONCE_SIZE + msg_len + SYMMETRIC_TAG_SIZE
+        );
         assert_eq!(cm.decrypt(&cipher, Some(&ad)).unwrap(), msg);
 
         let (tag, cipher) = cm.encrypt_detached(&msg, Some(&ad)).unwrap();
-        let tag: [u8; 16] = tag.try_into().unwrap();
-        assert_eq!(cipher.len(), 24 + msg_len);
+        let tag: [u8; SYMMETRIC_TAG_SIZE] = tag.try_into().unwrap();
+        assert_eq!(cipher.len(), SYMMETRIC_NONCE_SIZE + msg_len);
         assert_eq!(cm.decrypt_detached(&cipher, &tag, Some(&ad)).unwrap(), msg);
         let combined = [&cipher[..], &tag[..]].concat();
         assert_eq!(cm.decrypt(&combined, Some(&ad)).unwrap(), msg);
@@ -314,7 +319,7 @@ fn login_crypto_manager() {
     crate::init().unwrap();
 
     for v in LOGIN {
-        let manager = LoginCryptoManager::keygen(&b64_32(v.seed)).unwrap();
+        let manager = LoginCryptoManager::keygen(&b64_array(v.seed)).unwrap();
         assert_eq!(to_base64(manager.pubkey()).unwrap(), v.pubkey);
         for (msg_len, expected) in v.signatures {
             let signature = manager.sign_detached(&pattern(*msg_len, MSG_TAG)).unwrap();
@@ -329,17 +334,17 @@ fn box_keypairs() {
     crate::init().unwrap();
 
     for v in BOX_KEYPAIRS {
-        let manager = BoxCryptoManager::keygen(Some(&b64_32(v.seed))).unwrap();
+        let manager = BoxCryptoManager::keygen(Some(&b64_array(v.seed))).unwrap();
         assert_eq!(to_base64(manager.pubkey()).unwrap(), v.pubkey);
         assert_eq!(to_base64(manager.privkey()).unwrap(), v.privkey);
 
-        let manager = BoxCryptoManager::from_privkey(&b64_32(v.privkey)).unwrap();
+        let manager = BoxCryptoManager::from_privkey(&b64_array(v.privkey)).unwrap();
         assert_eq!(to_base64(manager.pubkey()).unwrap(), v.pubkey);
         assert_eq!(to_base64(manager.privkey()).unwrap(), v.privkey);
     }
 
     for (privkey, pubkey) in BOX_FROM_PRIVKEY {
-        let manager = BoxCryptoManager::from_privkey(&b64_32(privkey)).unwrap();
+        let manager = BoxCryptoManager::from_privkey(&b64_array(privkey)).unwrap();
         assert_eq!(to_base64(manager.pubkey()).unwrap(), *pubkey);
         assert_eq!(to_base64(manager.privkey()).unwrap(), *privkey);
     }
@@ -351,10 +356,10 @@ fn box_decrypt() {
     crate::init().unwrap();
 
     for v in BOX_MESSAGES {
-        let sender = BoxCryptoManager::keygen(Some(&b64_32(v.sender_seed))).unwrap();
-        let receiver = BoxCryptoManager::keygen(Some(&b64_32(v.receiver_seed))).unwrap();
-        let sender_pubkey: [u8; 32] = sender.pubkey().try_into().unwrap();
-        let receiver_pubkey: [u8; 32] = receiver.pubkey().try_into().unwrap();
+        let sender = BoxCryptoManager::keygen(Some(&b64_array(v.sender_seed))).unwrap();
+        let receiver = BoxCryptoManager::keygen(Some(&b64_array(v.receiver_seed))).unwrap();
+        let sender_pubkey: [u8; BOX_PUBLIC_KEY_SIZE] = sender.pubkey().try_into().unwrap();
+        let receiver_pubkey: [u8; BOX_PUBLIC_KEY_SIZE] = receiver.pubkey().try_into().unwrap();
         let msg = pattern(v.msg_len, MSG_TAG);
         let mut cipher = b64(v.cipher);
 
@@ -377,13 +382,13 @@ fn box_decrypt() {
 fn box_top_bit_pubkeys() {
     crate::init().unwrap();
 
-    let sender = BoxCryptoManager::keygen(Some(&b64_32(BOX_KEYPAIRS[1].seed))).unwrap();
-    let sender_pubkey: [u8; 32] = sender.pubkey().try_into().unwrap();
+    let sender = BoxCryptoManager::keygen(Some(&b64_array(BOX_KEYPAIRS[1].seed))).unwrap();
+    let sender_pubkey: [u8; BOX_PUBLIC_KEY_SIZE] = sender.pubkey().try_into().unwrap();
     let msg = pattern(100, MSG_TAG);
     for ((pubkey, cipher), receiver) in BOX_TOP_BIT_PUBKEYS.iter().zip(&BOX_KEYPAIRS[2..]) {
-        let pubkey = b64_32(pubkey);
+        let pubkey = b64_array(pubkey);
         let cipher = b64(cipher);
-        let receiver = BoxCryptoManager::keygen(Some(&b64_32(receiver.seed))).unwrap();
+        let receiver = BoxCryptoManager::keygen(Some(&b64_array(receiver.seed))).unwrap();
 
         assert_eq!(receiver.decrypt(&cipher, &sender_pubkey).unwrap(), msg);
         assert_eq!(sender.decrypt(&cipher, &pubkey).unwrap(), msg);
@@ -396,7 +401,7 @@ fn randombytes_deterministic_stream() {
     crate::init().unwrap();
 
     for (seed, size, expected) in RANDOMBYTES_DETERMINISTIC {
-        let out = randombytes_deterministic(*size, &b64_32(seed));
+        let out = randombytes_deterministic(*size, &b64_array(seed));
         assert_eq!(to_base64(&out).unwrap(), *expected, "size {}", size);
     }
 }
@@ -591,7 +596,7 @@ fn primitive_kdf() {
     crate::init().unwrap();
 
     for (id, context, key, expected) in KDF {
-        let subkey = primitives::kdf(*id, context, &b64(key).try_into().unwrap());
+        let subkey = primitives::kdf(*id, context, &b64_array(key));
         assert_eq!(
             subkey.to_vec(),
             b64(expected),
@@ -608,12 +613,12 @@ fn primitive_aead() {
     crate::init().unwrap();
 
     for v in AEAD {
-        let key = b64(v.key).try_into().unwrap();
-        let nonce = b64(v.nonce).try_into().unwrap();
+        let key = b64_array(v.key);
+        let nonce = b64_array(v.nonce);
         let msg = pattern(v.msg_len, MSG_TAG);
         let ad = ad(v.ad);
         let cipher = b64(v.cipher);
-        let tag = b64(v.tag).try_into().unwrap();
+        let tag = b64_array(v.tag);
         let detached = b64(v.detached);
 
         assert_eq!(
@@ -636,7 +641,7 @@ fn primitive_aead() {
     }
 
     for (key, cipher, ad_len, expected) in AEAD_OPEN {
-        let key = b64(key).try_into().unwrap();
+        let key = b64_array(key);
         assert_eq!(
             primitives::aead_open(&key, &b64(cipher), ad(*ad_len).as_deref()),
             opt_b64(*expected),
@@ -647,8 +652,8 @@ fn primitive_aead() {
     }
 
     for (key, cipher, tag, ad_len, expected) in AEAD_OPEN_DETACHED {
-        let key = b64(key).try_into().unwrap();
-        let tag = b64(tag).try_into().unwrap();
+        let key = b64_array(key);
+        let tag = b64_array(tag);
         assert_eq!(
             primitives::aead_open_detached(&key, &b64(cipher), &tag, ad(*ad_len).as_deref()),
             opt_b64(*expected),
@@ -665,10 +670,7 @@ fn primitive_box_beforenm() {
     crate::init().unwrap();
 
     for (pubkey, privkey, expected) in BOX_BEFORENM {
-        let shared = primitives::box_beforenm(
-            &b64(pubkey).try_into().unwrap(),
-            &b64(privkey).try_into().unwrap(),
-        );
+        let shared = primitives::box_beforenm(&b64_array(pubkey), &b64_array(privkey));
         assert_eq!(shared.to_vec(), b64(expected), "public key {}", pubkey);
     }
 }
@@ -679,15 +681,15 @@ fn primitive_secretbox() {
     crate::init().unwrap();
 
     for (key, nonce, msg_len, expected) in SECRETBOX {
-        let key = b64(key).try_into().unwrap();
+        let key = b64_array(key);
         let msg = pattern(*msg_len, MSG_TAG);
-        let cipher = primitives::secretbox_seal(&key, &b64(nonce).try_into().unwrap(), &msg);
+        let cipher = primitives::secretbox_seal(&key, &b64_array(nonce), &msg);
         assert_eq!(cipher, b64(expected));
         assert_eq!(primitives::secretbox_open(&key, &cipher), Some(msg));
     }
 
     for (key, cipher, expected) in SECRETBOX_OPEN {
-        let key = b64(key).try_into().unwrap();
+        let key = b64_array(key);
         assert_eq!(
             primitives::secretbox_open(&key, &b64(cipher)),
             opt_b64(*expected),

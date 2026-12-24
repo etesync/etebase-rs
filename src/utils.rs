@@ -3,10 +3,15 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chacha20::{
-    cipher::{KeyIvInit, StreamCipher},
+    cipher::{typenum::Unsigned, KeyIvInit, StreamCipher},
     XChaCha20,
 };
+use chacha20poly1305::{
+    aead::{AeadCore, KeySizeUser},
+    XChaCha20Poly1305,
+};
 use subtle::ConstantTimeEq;
+use x25519_dalek::X25519_BASEPOINT_BYTES;
 
 use super::error::{Error, Result};
 
@@ -14,15 +19,15 @@ pub type StrBase64 = str;
 pub type StringBase64 = String;
 
 /// The size of the salt added to the password to derive the symmetric encryption key
-pub const SALT_SIZE: usize = 16; // sodium.crypto_pwhash_argon2id_SALTBYTES
+pub const SALT_SIZE: usize = 16; // libsodium's crypto_pwhash_argon2id_SALTBYTES
 /// The size of the private encryption key
-pub const PRIVATE_KEY_SIZE: usize = 32; // sodium.crypto_box_curve25519xsalsa20poly1305_SECRETKEYBYTES;
+pub const PRIVATE_KEY_SIZE: usize = X25519_BASEPOINT_BYTES.len();
 /// The size of a symmetric encryption key
-pub const SYMMETRIC_KEY_SIZE: usize = 32; // sodium.crypto_aead_xchacha20poly1305_ietf_KEYBYTES;
+pub const SYMMETRIC_KEY_SIZE: usize = <XChaCha20Poly1305 as KeySizeUser>::KeySize::USIZE;
 /// The size of a symmetric encryption tag
-pub const SYMMETRIC_TAG_SIZE: usize = 16; // sodium.crypto_aead_xchacha20poly1305_ietf_ABYTES;
+pub const SYMMETRIC_TAG_SIZE: usize = <XChaCha20Poly1305 as AeadCore>::TagSize::USIZE;
 /// The size of a symmetric encryption nonce
-pub const SYMMETRIC_NONCE_SIZE: usize = 24; // sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+pub const SYMMETRIC_NONCE_SIZE: usize = <XChaCha20Poly1305 as AeadCore>::NonceSize::USIZE;
 
 /// The ISO/IEC 7816-4 padding marker, as used by libsodium's sodium_pad
 const PADDING_MARKER: u8 = 0x80;
