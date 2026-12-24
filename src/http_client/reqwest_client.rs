@@ -26,10 +26,12 @@ pub(super) struct Client {
 
 impl Client {
     pub fn new(client_name: &str) -> Result<Self> {
-        let req_client = ReqwestClient::builder()
+        let builder = ReqwestClient::builder()
             .user_agent(format!("{} {}", client_name, APP_USER_AGENT))
-            .redirect(Policy::none())
-            .build()?;
+            .redirect(Policy::none());
+        #[cfg(feature = "rustls")]
+        let builder = builder.use_rustls_tls();
+        let req_client = builder.build()?;
 
         Ok(Self { req_client })
     }

@@ -26,6 +26,7 @@ until it may become required.
 # Crate features
 
 - `networking` (default): a built-in HTTP client based on `reqwest`, using the platform's TLS library (OpenSSL on Linux). Without it, you supply your own client implementing `ClientImplementation`.
+- `rustls`: the same built-in HTTP client, but using [rustls](https://crates.io/crates/rustls) instead of the platform's TLS library, so no OpenSSL is needed. Server certificates are checked against the bundled Mozilla root certificates (`webpki-roots`), not the system's certificate store. Use it with `default-features = false`; if `networking` is also enabled, rustls is used.
 - `vendored-openssl`: like `networking`, but builds and statically links OpenSSL instead of using the system one, which makes cross-compiling easier. Has no effect on Windows, macOS or iOS, which don't use OpenSSL.
 
 # Build

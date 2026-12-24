@@ -7,27 +7,28 @@ use crate::{error::Error, online_managers::Authenticator};
 use super::error::Result;
 
 mod client_impl;
-#[cfg(feature = "networking")]
+#[cfg(feature = "__http-client")]
 mod reqwest_client;
 
 pub use client_impl::{ClientImplementation, Response};
 
-#[cfg(feature = "networking")]
+#[cfg(feature = "__http-client")]
 use reqwest_client::Client as ReqwestImpl;
 
 /// The network client to use to interact with the Etebase server
 ///
 /// This is in charge of actually connecting to the server and making network requests.
-/// If the `"networking"` crate feature is enabled, it uses an internal HTTP client based on
-/// the `reqwest` crate. If the feature is not enabled, an external HTTP(S) client implementation
-/// implementing the [`ClientImplementation`] trait needs to be supplied.
+/// If the `"networking"` or `"rustls"` crate feature is enabled, it uses an internal HTTP client
+/// based on the `reqwest` crate, with the platform's TLS library or with rustls respectively. If
+/// neither is enabled, an external HTTP(S) client implementation implementing the
+/// [`ClientImplementation`] trait needs to be supplied.
 #[derive(Clone)]
 pub struct Client {
     auth_token: Option<String>,
     pub(crate) api_base: Url,
-    #[cfg(feature = "networking")]
+    #[cfg(feature = "__http-client")]
     imp: Arc<ReqwestImpl>,
-    #[cfg(not(feature = "networking"))]
+    #[cfg(not(feature = "__http-client"))]
     imp: Arc<Box<dyn ClientImplementation>>,
 }
 
@@ -61,7 +62,7 @@ impl Client {
     /// // For an application called "FancyClient"
     /// let my_client = Client::new("FancyClient", "https://myhost.example");
     /// ```
-    #[cfg(feature = "networking")]
+    #[cfg(feature = "__http-client")]
     pub fn new(client_name: &str, server_url: &str) -> Result<Self> {
         let imp = ReqwestImpl::new(client_name)?;
         Ok(Self {
@@ -94,7 +95,7 @@ impl Client {
     /// let external_client = Box::new(ExternalClient);
     /// let my_client = Client::new_with_impl("https://myhost.example", external_client);
     /// ```
-    #[cfg(not(feature = "networking"))]
+    #[cfg(not(feature = "__http-client"))]
     pub fn new_with_impl(server_url: &str, imp: Box<dyn ClientImplementation>) -> Result<Self> {
         Ok(Self {
             api_base: Self::normalize_url(server_url)?,

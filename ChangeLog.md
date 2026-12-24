@@ -3,6 +3,7 @@
 ## Unreleased
 ### Features
 * Add a `vendored-openssl` feature that builds and statically links OpenSSL, for easier cross-compilation (#45)
+* Add a `rustls` feature: the built-in HTTP client using rustls instead of OpenSSL or the platform's TLS library. Use it with `default-features = false` (#44)
 
 ### Fixes
 * Content with repeated chunks (e.g. over 16 KiB of zeros or repeated text) was saved with wrong chunk indices, so reading it panicked or returned the chunks in the wrong order. Such content is now saved correctly, and an out-of-range chunk index returns an error instead of panicking. Content already saved this way by earlier versions cannot be recovered (#52)

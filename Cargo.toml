@@ -25,8 +25,11 @@ crate-type = ["lib"]
 
 [features]
 default = ["networking"]
-networking = ["reqwest", "dep:openssl", "dep:openssl-sys"]
+networking = ["__http-client", "reqwest/default-tls", "dep:openssl", "dep:openssl-sys"]
+rustls = ["__http-client", "reqwest/rustls-tls"]
 vendored-openssl = ["networking", "openssl?/vendored"]
+# Internal: the built-in client without a TLS backend; enable networking or rustls instead.
+__http-client = ["dep:reqwest"]
 
 [dependencies]
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
@@ -38,7 +41,7 @@ ed25519-dalek = "3.0.0"
 getrandom = "0.4.4"
 poly1305 = "0.9.1"
 remove_dir_all = "^0.8.2"
-reqwest = { version = "^0.12.28", features = ["blocking"], optional = true }
+reqwest = { version = "^0.12.28", default-features = false, features = ["blocking", "charset", "http2", "system-proxy"], optional = true }
 rmp-serde = "^1.1.0"
 salsa20 = "0.11.0"
 serde = { version = "^1.0.136", features = ["derive"] }
