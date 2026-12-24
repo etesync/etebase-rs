@@ -5,6 +5,22 @@
 
 ### Changes
 
+## Version 0.7.0
+### Features
+
+### Fixes
+* Replace the unmaintained `sodiumoxide` (RUSTSEC-2021-0137) with pure-Rust crypto crates (RustCrypto and dalek-cryptography). All data stays byte-for-byte compatible with libsodium, so existing accounts and data, and other Etebase clients, keep working. libsodium is no longer built or linked
+* Decrypting a truncated ciphertext now returns an error instead of panicking
+* Encrypting to a small-order (invalid) public key now returns an error. Previously the ciphertext contained uninitialised memory
+
+### Changes
+* The MSRV is now 1.85.0 (needed by `curve25519-dalek` 5.1, the only release without RUSTSEC-2026-0620, and by the current RustCrypto crates)
+* Password-based key derivation (argon2) is very slow in unoptimized builds. Applications using etebase should optimize it in their dev profile:
+  ```toml
+  [profile.dev.package.argon2]
+  opt-level = 3
+  ```
+
 ## Version 0.6.5
 ### Features
 
