@@ -5,6 +5,7 @@
 
 ### Fixes
 * Content with repeated chunks (e.g. over 16 KiB of zeros or repeated text) was saved with wrong chunk indices, so reading it panicked or returned the chunks in the wrong order. Such content is now saved correctly, and an out-of-range chunk index returns an error instead of panicking. Content already saved this way by earlier versions cannot be recovered (#52)
+* Require `openssl` 0.10.81 and `openssl-sys` 0.9.117, the first versions that build against OpenSSL 4 (#49)
 
 ### Changes
 * The integration tests accept servers that take a dependency without an etag to mean the item was never saved (etesync/server 0.15.1 and later), as well as older servers that reject it with HTTP 422

@@ -49,10 +49,10 @@ url = "^2.2.2"
 x25519-dalek = { version = "3.0.0", default-features = false, features = ["precomputed-tables", "zeroize"] }
 zeroize = "1.9.2"
 
-# transitive dependencies through reqwest -> native-tls; older versions fail to build against OpenSSL 3
+# transitive dependencies through reqwest -> native-tls; older versions fail to build against OpenSSL 4
 [target.'cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios")))'.dependencies]
-openssl = { version = "0.10.45", optional = true }
-openssl-sys = { version = "0.9.80", optional = true }
+openssl = { version = "0.10.81", optional = true }
+openssl-sys = { version = "0.9.117", optional = true }
 
 [profile.dev.package.argon2]
 opt-level = 3
