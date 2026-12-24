@@ -240,11 +240,11 @@ pub(crate) fn derive_key(
 
 pub(crate) struct CryptoManager {
     pub version: u8,
-    cipher_key: [u8; SYMMETRIC_KEY_SIZE],
-    mac_key: [u8; HASH_SIZE],
+    cipher_key: Zeroizing<[u8; SYMMETRIC_KEY_SIZE]>,
+    mac_key: Zeroizing<[u8; HASH_SIZE]>,
     pub asym_key_seed: [u8; SIGN_SEED_SIZE],
-    sub_derivation_key: [u8; HASH_SIZE],
-    deterministic_encryption_key: [u8; SYMMETRIC_KEY_SIZE],
+    sub_derivation_key: Zeroizing<[u8; HASH_SIZE]>,
+    deterministic_encryption_key: Zeroizing<[u8; SYMMETRIC_KEY_SIZE]>,
 }
 
 impl CryptoManager {
@@ -253,11 +253,11 @@ impl CryptoManager {
         context: &[u8; KDF_CONTEXT_SIZE],
         version: u8,
     ) -> Result<Self> {
-        let mut cipher_key = [0; SYMMETRIC_KEY_SIZE];
-        let mut mac_key = [0; HASH_SIZE];
+        let mut cipher_key = Zeroizing::new([0; SYMMETRIC_KEY_SIZE]);
+        let mut mac_key = Zeroizing::new([0; HASH_SIZE]);
         let mut asym_key_seed = [0; SIGN_SEED_SIZE];
-        let mut sub_derivation_key = [0; HASH_SIZE];
-        let mut deterministic_encryption_key = [0; SYMMETRIC_KEY_SIZE];
+        let mut sub_derivation_key = Zeroizing::new([0; HASH_SIZE]);
+        let mut deterministic_encryption_key = Zeroizing::new([0; SYMMETRIC_KEY_SIZE]);
 
         to_enc_error!(
             kdf_derive_from_key(&mut cipher_key, 1, *context, key),
@@ -360,15 +360,15 @@ impl CryptoManager {
     }
 
     pub fn derive_subkey(&self, salt: &[u8]) -> Result<[u8; HASH_SIZE]> {
-        generichash_quick(&self.sub_derivation_key, Some(salt))
+        generichash_quick(self.sub_derivation_key.as_ref(), Some(salt))
     }
 
     pub fn crypto_mac(&self) -> Result<CryptoMac> {
-        CryptoMac::new(Some(&self.mac_key))
+        CryptoMac::new(Some(self.mac_key.as_ref()))
     }
 
     pub fn calculate_mac(&self, msg: &[u8]) -> Result<[u8; HASH_SIZE]> {
-        generichash_quick(msg, Some(&self.mac_key))
+        generichash_quick(msg, Some(self.mac_key.as_ref()))
     }
 }
 
